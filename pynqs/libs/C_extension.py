@@ -95,3 +95,31 @@ def __(x: Tensor, sorb: int) -> Tensor:
 
 def packbits(x: Tensor, sorb: int) -> Tensor:
     return _packbits(x, sorb)
+
+
+_raw_permute_sgn = globals().get("permute_sgn")
+
+
+@torch.library.custom_op("mylib::permute_sgn", mutates_args={})
+def _permute_sgn(
+    image2: Tensor,  # (sorb,)
+    onstate: Tensor,  # (nbatch, sorb,)
+    sorb: int,
+) -> Tensor:
+    return _raw_permute_sgn(image2, onstate, sorb)
+
+
+@_permute_sgn.register_fake
+def _(image2, onstate, sorb) -> Tensor:
+    nbatch = onstate.shape[0]
+    result = torch.empty(nbatch, dtype=torch.float64, device=onstate.device)
+    return result
+
+
+@torch.compile
+def permute_sgn(
+    image2: Tensor,  # (sorb,)
+    onstate: Tensor,  # (nbatch, sorb,)
+    sorb: int,
+) -> Tensor:
+    return _permute_sgn(image2, onstate, sorb)

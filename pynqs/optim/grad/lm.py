@@ -23,7 +23,7 @@ from pynqs.utils.memorytrack import MemoryTrack
 from pynqs.config import cuda_synchronize
 from pynqs.libs.C_extension import unpackbits, packbits
 
-from .utilis_SR import _l2, compute_O, safe_cholesky_solve
+from .utils_sr import _l2, compute_O, safe_cholesky_solve
 from .eloc_grad import compute_dEloc
 
 
@@ -74,7 +74,7 @@ def LM_grad(
     Gc = torch.einsum("n,n,ni->i", prob_all_f, Ebar, O)  # (np)
     Gi = (Gr + Gc) / 2
     if rank == 0:
-        logger.info(f"LM |Gi|: {_l2(Gi):.4e}", master=True)
+        logger.debug(f"LM |Gi|: {_l2(Gi):.4e}", master=True)
     logger.info(f"Difference {torch.linalg.norm(Gr-Gc):.4e}")
     S = torch.einsum("n,ni,nj->ij", prob_all_f, Obar, O)  # (np,np)
     H = torch.einsum("n,ni,nj->ij", prob_all_f, Obar, h) - torch.einsum("i,j->ij", Gc, O_mean)  # (np,np)
@@ -134,7 +134,7 @@ def LM_grad(
     c0 = c0 / (1 - torch.einsum("i,i->", N, c0))
     dtheta = -c0[1:]
     if rank == 0:
-        logger.info(f"LM Delta theta L2: {_l2(dtheta):.4E}", master=True)
+        logger.debug(f"LM Delta theta L2: {_l2(dtheta):.4E}", master=True)
         logger.info(
             f"LM(Toulouse) c0: {c0[0]:.4e}, c-norm: {torch.linalg.norm(c0):.2e}, S shift={d:.1e}", master=True
         )

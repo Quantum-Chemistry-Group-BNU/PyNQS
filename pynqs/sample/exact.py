@@ -90,7 +90,8 @@ def construct_space_lut(
     sort_space: bool,
     alpha: float,
     return_rank: bool = True,
-) -> tuple[WavefunctionLUT, Tensor]:
+    build_lut: bool = True,
+) -> tuple[WavefunctionLUT | None, Tensor]:
     """
     CI_space LUT
     Args:
@@ -135,13 +136,16 @@ def construct_space_lut(
     else:
         psi_all = torch.cat(psi_all)
 
-    WF_LUT = WavefunctionLUT(
-        ci_space,
-        psi_all,
-        sorb,
-        device,
-        sort=sort_space,
-    )
+    if build_lut:
+        WF_LUT = WavefunctionLUT(
+            ci_space,
+            psi_all,
+            sorb,
+            device,
+            sort=sort_space,
+        )
+    else:
+        WF_LUT = None
 
     norm_all = (psi_rank.norm() ** alpha).reshape(-1)
     all_reduce_tensor(norm_all)
@@ -271,6 +275,7 @@ class ExactSampler(BaseSampler):
             sort_space=False,
             return_rank=True,
             alpha=self.alpha,
+            build_lut=False,
         )
 
         # To onv
@@ -291,6 +296,7 @@ class ExactSampler(BaseSampler):
             sort_space=False,
             return_rank=True,
             alpha=self.alpha,
+            build_lut=self.use_LUT,
         )
 
         if self.remove_det:

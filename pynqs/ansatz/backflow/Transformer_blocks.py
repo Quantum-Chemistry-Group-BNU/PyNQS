@@ -166,9 +166,12 @@ class Transformer(onv_to_matrix):
     """
     Transformer NN block for NNBF.
 
-    It extracts the orbital-matrix part of the legacy ``TransformerHHS`` ansatz:
-    spin-orbital pairs are encoded as four token types, passed through a non-causal
-    self-attention stack, then decoded position-wise to ``(n_det, nqubits, nele)``.
+    It extracts the orbital-matrix part of the legacy ``TransformerHHS`` ansatz.
+    By default, spin-orbital pairs are encoded as four token types, passed
+    through a non-causal self-attention stack, then decoded position-wise to
+    ``(n_det, nqubits, nele)``. With ``spin_adapted=True``, the input is the
+    spatial-orbital occupation used by ``SAAM_NNBF`` and ``-2, 0, 2`` are encoded
+    as three token types.
     """
 
     def __init__(
@@ -185,6 +188,7 @@ class Transformer(onv_to_matrix):
         n_det: int = 2,
         positionwise_decoder_hidden: bool = False,
         positionwise_decoder_output: bool = True,
+        spin_adapted: bool = False,
     ) -> None:
         super().__init__(
             nqubits=nqubits,
@@ -193,10 +197,14 @@ class Transformer(onv_to_matrix):
             device=device,
         )
 
-        if nqubits % 2 != 0:
+        if not spin_adapted and nqubits % 2 != 0:
             raise ValueError(f"Transformer requires even nqubits for spin-orbital pairs, got {nqubits}")
         if d_model % n_heads != 0:
             raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+
+        block_size = nqubits if spin_adapted else nqubits // 2
+        vocab_size = 3 if spin_adapted else 4
+        output_size = nele * n_det if spin_adapted else 2 * nele * n_det
 
         self.nele = nele
         self.n_det = n_det
@@ -207,10 +215,13 @@ class Transformer(onv_to_matrix):
         self.hidden_activation_name = hidden_activation
         self.positionwise_decoder_hidden = positionwise_decoder_hidden
         self.positionwise_decoder_output = positionwise_decoder_output
+        self.spin_adapted = spin_adapted
+        self.block_size = block_size
+        self.vocab_size = vocab_size
 
         self.amp_layers = _TransformerEncoder(
-            block_size=nqubits // 2,
-            vocab_size=4,
+            block_size=block_size,
+            vocab_size=vocab_size,
             d_model=d_model,
             n_layers=n_layers,
             n_heads=n_heads,
@@ -222,7 +233,7 @@ class Transformer(onv_to_matrix):
         if self.positionwise_decoder_hidden:
             self.decoder = nn.ModuleList(
                 [
-                    _PositionwiseLinear(d_model, d_model, nqubits // 2, **self.factory_kwargs)
+                    _PositionwiseLinear(d_model, d_model, block_size, **self.factory_kwargs)
                     for _ in range(decode_layers)
                 ]
             )
@@ -232,9 +243,9 @@ class Transformer(onv_to_matrix):
             )
 
         if self.positionwise_decoder_output:
-            self.to_orb = _PositionwiseLinear(d_model, 2 * nele * n_det, nqubits // 2, **self.factory_kwargs)
+            self.to_orb = _PositionwiseLinear(d_model, output_size, block_size, **self.factory_kwargs)
         else:
-            self.to_orb = nn.Linear(d_model, 2 * nele * n_det, **self.factory_kwargs)
+            self.to_orb = nn.Linear(d_model, output_size, **self.factory_kwargs)
         self.hidden_activation = activation_dict[hidden_activation.lower()]()
 
     def forward(self, x: Tensor) -> Tensor:
@@ -258,11 +269,16 @@ class Transformer(onv_to_matrix):
     @torch.no_grad()
     def state_to_int(self, x: Tensor, value=-1) -> Tensor:
         """
-        Convert spin-orbital pairs to token ids: ``00 -> 0``, ``10 -> 1``,
-        ``01 -> 2``, and ``11 -> 3``. Legacy ``-1/+1`` inputs are treated as
-        ``0/1`` by replacing ``value`` with zero before tokenization.
+        Convert the input occupation to token ids. In the default route,
+        spin-orbital pairs map as ``00 -> 0``, ``10 -> 1``, ``01 -> 2``, and
+        ``11 -> 3``. In the spin-adapted route used by ``SAAM_NNBF``, spatial
+        orbital occupations map as ``-2 -> 0``, ``0 -> 1``, and ``2 -> 2``.
+        Legacy ``-1/+1`` inputs are treated as ``0/1`` by replacing ``value``
+        with zero before tokenization.
         """
         x = x.masked_fill(x == value, 0).long()
+        if self.spin_adapted:
+            return (x + 2) // 2
         return x[:, ::2] + x[:, 1::2] * 2
 
     def extra_repr(self) -> str:
@@ -271,7 +287,8 @@ class Transformer(onv_to_matrix):
             f"d_model={self.d_model}, n_layers={self.n_layers}, n_heads={self.n_heads}, "
             f"decode_layers={self.decode_layers}, hidden_activation={self.hidden_activation_name}, "
             f"positionwise_decoder_hidden={self.positionwise_decoder_hidden}, "
-            f"positionwise_decoder_output={self.positionwise_decoder_output}"
+            f"positionwise_decoder_output={self.positionwise_decoder_output}, "
+            f"spin_adapted={self.spin_adapted}, vocab_size={self.vocab_size}"
         )
         s += f"\nparams: amplitude={self.amp_layers.get_num_params()}"
         return s

@@ -7,6 +7,7 @@ The official code is kept below, followed by a small PyNQS wrapper.
 
 import torch
 import torch.distributed as dist
+from loguru import logger
 
 
 def zeropower_via_newtonschulz5(G, steps: int):
@@ -346,6 +347,38 @@ def _iter_named_parameters(model_or_params):
         yield str(idx), param
 
 
+def _is_rank0():
+    return not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0
+
+
+def _format_muon_init_log_lines(named_parameters, param_groups):
+    muon_param_ids = {id(param) for group in param_groups if group["use_muon"] for param in group["params"]}
+    grouped_parameters = {"Muon": [], "AuxAdam (non-Muon)": []}
+    for name, param in named_parameters:
+        if not param.requires_grad:
+            continue
+        group_name = "Muon" if id(param) in muon_param_ids else "AuxAdam (non-Muon)"
+        grouped_parameters[group_name].append((name, param))
+
+    lines = []
+    for group_name, parameters in grouped_parameters.items():
+        for name, param in parameters:
+            lines.append(
+                f"Muon init [{group_name}]: name={name}, shape={tuple(param.shape)}, "
+                f"params={param.numel()}, dtype={param.dtype}"
+            )
+
+    muon_params = sum(param.numel() for _, param in grouped_parameters["Muon"])
+    aux_params = sum(param.numel() for _, param in grouped_parameters["AuxAdam (non-Muon)"])
+    lines.append(
+        "Muon init summary: "
+        f"Muon blocks={len(grouped_parameters['Muon'])}, params={muon_params}; "
+        f"non-Muon blocks={len(grouped_parameters['AuxAdam (non-Muon)'])}, params={aux_params}; "
+        f"total params={muon_params + aux_params}"
+    )
+    return lines
+
+
 def build_muon_param_groups(
     model_or_params,
     *,
@@ -424,6 +457,12 @@ class Muon(OfficialSingleDeviceMuonWithAuxAdam):
         aux_weight_decay=0.0,
         use_muon=None,
     ):
+        if isinstance(model_or_params, torch.nn.Module):
+            named_parameters = list(model_or_params.named_parameters())
+        else:
+            model_or_params = list(model_or_params)
+            named_parameters = list(_iter_named_parameters(model_or_params))
+
         param_groups = build_muon_param_groups(
             model_or_params,
             lr=lr,
@@ -436,6 +475,9 @@ class Muon(OfficialSingleDeviceMuonWithAuxAdam):
             use_muon=use_muon,
         )
         super().__init__(param_groups)
+        if _is_rank0():
+            for line in _format_muon_init_log_lines(named_parameters, self.param_groups):
+                logger.info(line)
 
 
 __all__ = [

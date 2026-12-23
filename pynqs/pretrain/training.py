@@ -16,6 +16,7 @@ from torch.optim.optimizer import Optimizer
 from torch import nn, Tensor
 from torch.optim.lr_scheduler import LRScheduler
 
+from pynqs.ansatz.backflow.projected_linear import ProjectionCaches
 from pynqs.libs.C_extension import unpackbits
 from pynqs.utils.enums import SampleMethod
 from pynqs.utils.hamiltonian import ElectronInfo
@@ -273,6 +274,8 @@ class PreTrain:
         self.rank = get_rank()
         self.world_size = get_world_size()
         self.model = phi_model
+        self._projection_caches = ProjectionCaches(self.model)
+        self._projection_caches.refresh()
         use_LUT = True
         self.dtype = dtype_config.default_dtype
         self.device = device
@@ -898,6 +901,7 @@ class PreTrain:
         dtheta = torch.cat(grads)
         dtheta_l2 = torch.linalg.vector_norm(dtheta).item()
         self.opt.step()
+        self._projection_caches.refresh()
         after_param = [param.data.flatten().detach().clone() for param in self.model.parameters()]
         dtheta_opt = torch.cat([p0 - p1 for p0, p1 in zip(before_param, after_param)])
         p_diff = torch.linalg.vector_norm(dtheta_opt).item()

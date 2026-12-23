@@ -1,4 +1,6 @@
 import torch, scipy, numpy, re
+import math
+from torch.nn import functional as F
 from torch import nn, Tensor
 import torch.autograd.profiler as profiler
 from loguru import logger
@@ -26,6 +28,83 @@ Method2expr = {
 }
 
 
+class _DeterminantWeightHeads(nn.Module):
+    """Independent linear heads with per-head parameter normalization."""
+
+    def __init__(self, source: nn.Linear, n_det: int, eps: float, *, param_norm: bool = False) -> None:
+        super().__init__()
+        if n_det < 1 or source.out_features % n_det:
+            raise ValueError("Output size must be divisible by a positive n_det")
+        self.n_det, self.eps = n_det, eps
+        self.param_norm = param_norm
+        self.in_features, self.out_features = source.in_features, source.out_features
+        self.heads = nn.ModuleList()
+        width = source.out_features // n_det
+        for i in range(n_det):
+            # Meta construction preserves the original initialization and RNG stream.
+            head = nn.Linear(source.in_features, width, bias=source.bias is not None, device="meta")
+            rows = slice(i * width, (i + 1) * width)
+            head.weight = nn.Parameter(source.weight[rows].detach().clone(), source.weight.requires_grad)
+            if source.bias is not None:
+                head.bias = nn.Parameter(source.bias[rows].detach().clone(), source.bias.requires_grad)
+            self.heads.append(head)
+        self.train(source.training)
+
+    def _forward_head(self, x: Tensor, head: nn.Linear) -> Tensor:
+        weight, bias = head.weight, head.bias
+        if not self.param_norm:
+            return F.linear(x, F.layer_norm(weight, weight.shape, eps=self.eps), bias)
+
+        # One scale for all configurations and both affine terms of this head.
+        squared_sum = weight.square().sum()
+        size = weight.numel()
+        if bias is not None:
+            squared_sum = squared_sum + bias.square().sum()
+            size += bias.numel()
+        inverse_rms = (squared_sum / size + self.eps).rsqrt()
+        return F.linear(x, weight * inverse_rms, None if bias is None else bias * inverse_rms)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return torch.cat([self._forward_head(x, head) for head in self.heads], dim=-1)
+
+    def get_extra_state(self) -> dict:
+        eps_key = "param_norm_eps" if self.param_norm else "weight_norm_eps"
+        return {"n_det": self.n_det, eps_key: self.eps}
+
+    def set_extra_state(self, state: dict) -> None:
+        if state["n_det"] != self.n_det:
+            raise ValueError("Checkpoint and model have different numbers of output heads")
+        eps_key = "param_norm_eps" if self.param_norm else "weight_norm_eps"
+        if eps_key not in state:
+            raise ValueError("Checkpoint and model use different output head normalization modes")
+        eps = float(state[eps_key])
+        if not math.isfinite(eps) or eps <= 0:
+            raise ValueError(f"Checkpoint {eps_key} must be finite and positive")
+        self.eps = eps
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Legacy Linear weights initialize a new model, not an equivalent resumed state.
+        if prefix + "weight" in state_dict:
+            width = self.out_features // self.n_det
+            for name in ("weight", "bias"):
+                key = prefix + name
+                if key in state_dict:
+                    value = state_dict.pop(key)
+                    expected = (
+                        (self.out_features, self.in_features) if name == "weight" else (self.out_features,)
+                    )
+                    if value.shape != expected:
+                        raise ValueError(f"Invalid legacy output {name} shape: {value.shape}")
+                    for i in range(self.n_det):
+                        state_dict[f"{prefix}heads.{i}.{name}"] = value[i * width : (i + 1) * width].clone()
+            state_dict[prefix + "_extra_state"] = self.get_extra_state()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+
 class HFPS(nn.Module):
     """
     nqubits: number of spin orbitals (K)
@@ -44,6 +123,13 @@ class HFPS(nn.Module):
     use_hole: hole rep.
     use_SAAM: use SAAM
           spin: number of single electrons
+    use_mix_coeff: trainable real coefficient per determinant term
+    use_mat_rms: per-configuration matrix RMS before slogdet; implies use_mix_coeff
+    det_rms_eps: floor inside the RMS scale
+    use_head_weight_norm: split final Linear into D heads and normalize each global weight matrix
+    head_weight_norm_eps: epsilon for weight normalization; biases remain unnormalized
+    use_head_param_norm: headpn, scale each head's weight and bias by the same joint RMS
+    head_param_norm_eps: positive constant added to the mean square for headpn
     """
 
     def __init__(
@@ -69,8 +155,34 @@ class HFPS(nn.Module):
         params_file: str = None,
         iscale: float = 1e-3,
         normalization: float = 1.0,
+        use_mix_coeff: bool = False,
+        use_mat_rms: bool = False,
+        det_rms_eps: float = 1e-12,
+        use_head_weight_norm: bool = False,
+        head_weight_norm_eps: float = 1e-8,
+        use_head_param_norm: bool = False,
+        head_param_norm_eps: float = 1e-8,
     ) -> None:
         super(HFPS, self).__init__()
+        self.use_head_weight_norm = bool(use_head_weight_norm)
+        self.use_head_param_norm = bool(use_head_param_norm)
+        if self.use_head_weight_norm and self.use_head_param_norm:
+            raise ValueError(
+                "head weight normalization and head parameter normalization are mutually exclusive"
+            )
+        split_heads = self.use_head_weight_norm or self.use_head_param_norm
+        if split_heads:
+            norm_name = (
+                "head parameter normalization" if self.use_head_param_norm else "head weight normalization"
+            )
+            if use_mat_rms:
+                raise ValueError(f"{norm_name} and per-sample matrix RMS are mutually exclusive")
+            if method != 0 or not HFDS or param_dtype.is_complex:
+                raise ValueError(f"{norm_name} requires real method=0, HFDS=1")
+            head_eps = head_param_norm_eps if self.use_head_param_norm else head_weight_norm_eps
+            if not math.isfinite(head_eps) or head_eps <= 0:
+                eps_name = "head_param_norm_eps" if self.use_head_param_norm else "head_weight_norm_eps"
+                raise ValueError(f"{eps_name} must be finite and positive")
         self.iscale = iscale
         self.device = device
         self.param_dtype = self.dtype = param_dtype
@@ -185,6 +297,8 @@ class HFPS(nn.Module):
             file_params_dict: dict[str, Tensor] = torch.load(
                 self.params_file, map_location="cpu", weights_only=False
             )["model"]
+            if split_heads and any(".heads." in key for key in file_params_dict):
+                raise ValueError("Use strict load_state_dict for split-head checkpoints, not params_file")
             pattern = re.compile(r"^module\.(?:.*\.)?hidden_layer\.")
             new_state_dict = {}
             for key, value in file_params_dict.items():
@@ -205,6 +319,11 @@ class HFPS(nn.Module):
                     shape0 = bias_value.shape[0]
                     self.hidden_layer[i].bias.data[:shape0] = bias_value
                     self.load = True
+
+        if split_heads:
+            self.hidden_layer[-1] = _DeterminantWeightHeads(
+                self.hidden_layer[-1], self.n_det, float(head_eps), param_norm=self.use_head_param_norm
+            )
 
         self.normalization = 1 / iscale if normalization is None else normalization
         # self.normalization = 1/iscale if (params_file == None and normalization is None) else normalization
@@ -233,6 +352,36 @@ class HFPS(nn.Module):
         if self.use_SAAM:
             self.Fj, self.Nj, self.chi = get_SAAM(self.nele, self.alpha_nele, self.spin, self.device)
 
+        if det_rms_eps <= 0:
+            raise ValueError(f"det_rms_eps must be positive, got {det_rms_eps}")
+        self.det_rms_eps = float(det_rms_eps)
+        self.use_mat_rms = bool(use_mat_rms)
+        self.use_mix_coeff = bool(use_mix_coeff) or self.use_mat_rms or split_heads
+        if self.use_mat_rms:
+            if not self.HFDS:
+                raise ValueError("use_mat_rms is defined for the HFDS determinant branch, not Pfaffian")
+            if self.method != 0:
+                raise ValueError(f"use_mat_rms is only implemented for method=0, got method={self.method}")
+        if self.use_mix_coeff:
+            self.mix_coeff = nn.Parameter(torch.ones(self.n_det, **self.factory_kwargs))
+        else:
+            self.register_parameter("mix_coeff", None)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Loading an old unsplit model into the opt-in architecture is initialization only.
+        legacy_weight = f"{prefix}hidden_layer.{self.n_layer}.weight"
+        if (
+            (self.use_head_weight_norm or self.use_head_param_norm)
+            and legacy_weight in state_dict
+            and prefix + "mix_coeff" not in state_dict
+        ):
+            state_dict[prefix + "mix_coeff"] = torch.ones_like(self.mix_coeff)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def extra_repr(self) -> str:
         s = (
             f"Method = {self.method}, iDet={self.HFDS}, load={self.load}, "
@@ -243,7 +392,17 @@ class HFPS(nn.Module):
             s += f"Shape of Fvv is {(self.nqubits, self.nqubits)}, Fhh is {(self.n_hidden, self.n_hidden)}.\n"
             s += f"Half of parameters in MLP is used for Jastrow factor.\n "
         s += f"Use HOLE={self.use_hole}, SAAM={self.use_SAAM}, spin={self.spin}, init iscale={self.iscale:.2e}, norm={self.normalization}, ndet={self.n_det}"
+        s += f", mix_coeff={self.use_mix_coeff}, mat_rms={self.use_mat_rms}, det_rms_eps={self.det_rms_eps:.1e}"
+        s += f", head_weight_norm={self.use_head_weight_norm}"
+        if self.use_head_weight_norm:
+            s += f", head_weight_norm_eps={self.hidden_layer[-1].eps:.1e}"
+        if self.use_head_param_norm:
+            s += f", head_param_norm=True, head_param_norm_eps={self.hidden_layer[-1].eps:.1e}"
         return s
+
+    def _matrix_rms(self, mat: Tensor) -> Tensor:
+        n = mat.shape[-1]
+        return (mat.square().sum(dim=(-2, -1), keepdim=True) / n + self.det_rms_eps).sqrt()
 
     def forward(self, x: Tensor, pretrain=False) -> Tensor:
         nqubits = self.nqubits
@@ -272,6 +431,10 @@ class HFPS(nn.Module):
         if self.method == 2:
             psi = psi[..., : self.n_hidden]
             J1 = psi[..., self.n_hidden :]
+
+        if self.use_mat_rms and self.use_SAAM:
+            # One spatial scale per term, shared by the full spin-adapted sum.
+            psi = psi / self._matrix_rms(psi)
 
         if self.use_SAAM:
             assert self.method == 0
@@ -335,6 +498,8 @@ class HFPS(nn.Module):
             psi = psi + F0
 
         # (nbatch, ndet, nj, nele, nele) -> (nbatch, nj, ndet)
+        if self.use_mat_rms and not self.use_SAAM:
+            psi = psi / self._matrix_rms(psi)
         psi = self.normalization * psi
         if self.HFDS:
             assert not self.method == 2
@@ -351,6 +516,8 @@ class HFPS(nn.Module):
                 psi = psi * Pfaffian(J2, method="LTL")
 
         # (nbatch, ndet, nj) -> (nbatch, nj)
+        if self.mix_coeff is not None:
+            psi = psi * self.mix_coeff.reshape(1, -1, 1)
         psi = psi.sum(1)
         psi = torch.einsum("bj,j->b", psi, self.Fj).real
         psi = psi * self.J(x_j)

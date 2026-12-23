@@ -1,6 +1,7 @@
 #include "cuda_tensor.h"
 
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <cassert>
 #include <cstdint>
@@ -244,59 +245,66 @@ Tensor get_merged_tensor_cuda(const Tensor &bra, const int nele, const int sorb,
 }
 
 
-tuple_tensor_2d get_comb_tensor_fused_cuda(const Tensor &bra_tensor,
-                                           const int sorb, const int nele,
-                                           const int noA, const int noB,
-                                           const Tensor &h1e,
-                                           const Tensor &h2e) {
-  // bra_tensor: (nbatch, bra_len * 8)
-  const int64_t bra_len = (sorb - 1) / 64 + 1;
-  const int64_t ncomb = squant::get_Num_SinglesDoubles_cuda(sorb, noA, noB) + 1;
-  const int nbatch = bra_tensor.size(0);
+static void check_excitation_input(const Tensor &bra, int sorb, int noA, int noB) {
+  CHECK_INPUT(bra);
+  TORCH_CHECK(bra.dim() == 2 && bra.size(1) == MAX_SORB_LEN * 8 &&
+                  bra.scalar_type() == torch::kUInt8 && sorb > 0 &&
+                  sorb <= MAX_SORB_LEN * 64 && sorb % 2 == 0,
+              "Expected packed uint8 rows matching MAX_SORB and even sorb");
+  TORCH_CHECK(noA >= 0 && noB >= 0 && noA <= sorb / 2 && noB <= sorb / 2,
+              "Invalid spin populations");
+}
 
-  Tensor comb, Hmat;
-  // bra is empty
-  if (bra_tensor.numel() == 0) {
-    auto device = bra_tensor.device();
-    comb = torch::empty(
-        {0, ncomb, bra_len * 8},
-        torch::TensorOptions().dtype(torch::kUInt8).device(device));
-    Hmat = torch::empty(
-        {0, ncomb},
-        torch::TensorOptions().dtype(h1e.dtype()).device(device));
-    return std::make_tuple(comb, Hmat);
+tuple_tensor_2d get_comb_tensor_fused_cuda(
+    const Tensor &bra, int sorb, int nele, int noA, int noB,
+    const Tensor &h1e, const Tensor &h2e, bool hij_only) {
+  check_excitation_input(bra, sorb, noA, noB);
+  const c10::cuda::CUDAGuard guard(bra.device());
+  TORCH_CHECK(h1e.device() == bra.device() && h2e.device() == bra.device() &&
+                  h1e.is_contiguous() && h2e.is_contiguous() && nele == noA + noB,
+              "Expected contiguous integrals on the same GPU and nele = noA + noB");
+  const int64_t rows = bra.size(0);
+  const int64_t cols = squant::get_Num_SinglesDoubles_cuda(sorb, noA, noB) + 1;
+  TORCH_CHECK(rows * sorb <= INT_MAX && rows * ((cols + 255) / 256) <= INT_MAX,
+              "Too many parents in one excitation batch");
+  Tensor merged = get_merged_tensor_cuda(bra, nele, sorb, noA, noB);
+  Tensor hij = torch::empty({rows, cols}, h1e.options());
+  Tensor comb;
+  unsigned long *out = nullptr;
+  if (!hij_only) {
+    comb = torch::empty({rows, cols, bra.size(1)}, bra.options());
+    out = reinterpret_cast<unsigned long *>(comb.data_ptr<uint8_t>());
   }
+  if (rows) {
+    auto *in = reinterpret_cast<unsigned long *>(bra.data_ptr<uint8_t>());
+    AT_DISPATCH_FLOATING_TYPES(h1e.scalar_type(), "get_comb_tensor_fused_cuda", ([&] {
+      squant::get_comb_fused_cuda<scalar_t>(
+          in, out, merged.data_ptr<int16_t>(), h1e.data_ptr<scalar_t>(),
+          h2e.data_ptr<scalar_t>(), hij.data_ptr<scalar_t>(), sorb,
+          MAX_SORB_LEN, noA, noB, rows, cols);
+    }));
+  }
+  return hij_only ? std::make_tuple(hij, merged) : std::make_tuple(comb, hij);
+}
 
-  // comb: (nbatch, ncomb, bra_len * 8)
-  Hmat = torch::empty({nbatch, ncomb}, h1e.options());
-  comb = torch::empty({nbatch, ncomb, bra_len * 8}, bra_tensor.options());
-  unsigned long *comb_ptr =
-      reinterpret_cast<unsigned long *>(comb.data_ptr<uint8_t>());
-  auto *bra_ptr = reinterpret_cast<unsigned long *>(bra_tensor.data_ptr<uint8_t>());
-
-  // run cuda, merged: (nbatch, ncomb)
-  // torch::cuda::synchronize();
-  // auto t0 = tools::get_time();
-  Tensor merged = get_merged_tensor_cuda(bra_tensor, nele, sorb, noA, noB);
-  // torch::cuda::synchronize();
-  // auto t1 = tools::get_time();
-  int16_t *merged_ptr = merged.data_ptr<int16_t>();
-  AT_DISPATCH_FLOATING_TYPES(h1e.scalar_type(), "get_comb_tensor_fused_cuda", ([&] {
-    using T = scalar_t;
-    T* Hmat_ptr = Hmat.data_ptr<T>();
-    const T* h1e_ptr = h1e.data_ptr<T>();
-    const T* h2e_ptr = h2e.data_ptr<T>();
-
-    squant::get_comb_fused_cuda<T>(bra_ptr, comb_ptr, merged_ptr,
-                                   h1e_ptr, h2e_ptr, Hmat_ptr,
-                                   sorb, bra_len, noA, noB, nbatch, ncomb);
-  }));
-
-  // torch::cuda::synchronize();
-  // auto t2 = tools::get_time();
-  // std::cout << std::setprecision(6) << "merged, fused: " << tools::get_duration_nano(t1-t0)/1.0e06 << " "
-  // << tools::get_duration_nano(t2-t1)/1.0e06 << " ms " <<std::endl;
-  return std::make_tuple(comb, Hmat);
+Tensor reconstruct_kets_cuda(const Tensor &bra, const Tensor &merged,
+                             const Tensor &slots, int sorb, int noA, int noB) {
+  check_excitation_input(bra, sorb, noA, noB);
+  const c10::cuda::CUDAGuard guard(bra.device());
+  TORCH_CHECK(merged.device() == bra.device() && slots.device() == bra.device() &&
+                  merged.is_contiguous() && slots.is_contiguous() &&
+                  merged.dim() == 2 && merged.size(0) == bra.size(0) &&
+                  merged.size(1) == sorb && slots.dim() == 1,
+              "Expected merged[B,sorb] and flat slots on the bra device");
+  Tensor kets = torch::empty({slots.numel(), bra.size(1)}, bra.options());
+  if (slots.numel()) {
+    squant::reconstruct_kets_cuda(
+        reinterpret_cast<const unsigned long *>(bra.data_ptr<uint8_t>()),
+        merged.data_ptr<int16_t>(), slots.data_ptr<int64_t>(),
+        reinterpret_cast<unsigned long *>(kets.data_ptr<uint8_t>()),
+        sorb, noA, noB, bra.size(0), slots.numel());
+  }
+  return kets;
 }
 
 tuple_tensor_2d get_comb_tensor_cuda(const Tensor &bra_tensor, const int sorb,

@@ -15,11 +15,13 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from loguru import logger
 
 from pynqs.distributed import get_rank, get_world_size, scatter_tensor, gather_tensor
+from pynqs.utils.checkpoint import resolve_checkpoint
 from pynqs.utils.hamiltonian import ElectronInfo
 from pynqs.config import dtype_config
 from pynqs.utils.tools import VERSION, dump_input, sys_info
-from pynqs.sample import Sampler, SampleParams
-from pynqs.ansatz import Excitedwavefunctions
+from pynqs.sample import PenaltySampler, Sampler, SampleParams
+from pynqs.ansatz import Excitedwavefunctions, Penaltywavefunctions
+from pynqs.ansatz.backflow.projected_linear import ProjectionCaches
 
 from torch.optim.lr_scheduler import LRScheduler
 
@@ -43,12 +45,9 @@ class BaseVMCOptimizer(ABC):
         opt: Optimizer,
         lr_scheduler: Union[List[LRScheduler], LRScheduler] = None,
         max_iter: int = 2000,
-        check_point: Optional[str] = None,
+        checkpoint: Optional[str] = None,
         read_model_only: bool = False,
         only_sample: bool = False,
-        sr: bool = False,
-        use_lm: bool = False,
-        use_rgn: bool = False,
         interval: int = 100,
         prefix: str = "VMC",
         MAX_AD_DIM: int = -1,
@@ -67,13 +66,16 @@ class BaseVMCOptimizer(ABC):
         spin_raising_scheduler: Optional[Callable[[int], float]] = None,
         clip_eloc: bool = False,
         NES_w: Tensor = None,
+        **deprecated_kwargs,
     ) -> None:
+        checkpoint = resolve_checkpoint(checkpoint, deprecated_kwargs)
         self.default_dtype = dtype_config.default_dtype
         self.device = dtype_config.device
         self.rank = get_rank()
         self.world_size = get_world_size()
         self.model = nqs
         self.iNES = False
+        self.iPenalty = isinstance(nqs.module, Penaltywavefunctions)
         self.NES_K = 1
         if isinstance(nqs.module, Excitedwavefunctions):
             self.iNES = True
@@ -100,12 +102,12 @@ class BaseVMCOptimizer(ABC):
         self.grad_e_lst: Tuple[List[float], List[float]] = ([], [])
         self.e_lst: List[float] = []
         # read checkpoint file:
-        if check_point is not None:
-            self.read_checkpoint(check_point, read_model_only)
+        self._projection_caches = ProjectionCaches(self.model)
+        if checkpoint is not None:
+            self.read_checkpoint(checkpoint, read_model_only)  # post-load hooks refresh existing buffers
+        else:
+            self._projection_caches.refresh()
 
-        self.use_sr: bool = bool(sr)
-        self.use_lm: bool = bool(use_lm)
-        self.use_rgn: bool = bool(use_rgn)
         self.max_iter = max_iter
         self.MAX_AD_DIM = MAX_AD_DIM
 
@@ -113,33 +115,33 @@ class BaseVMCOptimizer(ABC):
         self.sampler_param = sampler_param
         # spin_raising_coeff: float = 1.0
         # use_spin_raising = True
-        self.sampler = Sampler(
-            self.model,
-            electron_info,
-            self.sampler_param,
-            use_spin_raising=use_spin_raising,
-            spin_raising_coeff=spin_raising_coeff,
-            only_sample=only_sample,
-            clip_eloc=clip_eloc,
-            NES_K=self.NES_K,
-            NES_w=self.NES_w,
-        )
+        if self.iPenalty:
+            use_spin_raising = True
+            self.sampler = PenaltySampler(
+                self.model,
+                electron_info,
+                self.sampler_param,
+                use_spin_raising=use_spin_raising,
+                only_sample=only_sample,
+            )
+        else:
+            self.sampler = Sampler(
+                self.model,
+                electron_info,
+                self.sampler_param,
+                use_spin_raising=use_spin_raising,
+                spin_raising_coeff=spin_raising_coeff,
+                only_sample=only_sample,
+                clip_eloc=clip_eloc,
+                NES_K=self.NES_K,
+                NES_w=self.NES_w,
+            )
 
         self.exact = self.sampler.exact
         self.only_sample = only_sample
 
-        # if hasattr(self.sampler.SamplerState, "last") and hasattr(self, "sampler_last"):
-        #     if self.rank == 0:
-        #         sampler_last = self.sampler_last.to(self.device)
-        #     else:
-        #         sampler_last: Tensor = None
-        #     sampler_last = scatter_tensor(sampler_last, self.device, torch.uint8)
-        #     self.sampler.SamplerState.last = sampler_last
-        #     if get_rank() == 0:
-        #         logger.info(
-        #             f"Load MCMC starting state ({sampler_last.shape}) from checkpoint",
-        #             master=True,
-        #         )
+        if not self.iPenalty and getattr(self.sampler.SamplerState.params, "starting", None) == "checkpoint":
+            self._restore_mcmc_checkpoint_start()
 
         # add coeff <S-S+> in Hamiltonian
         self.use_spin_raising = use_spin_raising
@@ -182,14 +184,11 @@ class BaseVMCOptimizer(ABC):
             params_num = sum(map(torch.numel, self.model.parameters()))
             s = f"NQS model:\n{self.model}\n"
             s += f"The number param of NQS model: {params_num}\n"
-            s += f"Optimizer:\n{self.opt}\n"
-            if self.use_clip_grad:
-                s += f"Clip-grad method: {self.clip_grad_method}, "
-                if self.use_3sigma and self.clip_grad_method == "L2":
-                    s += f"Use 3σ clip grad in {self.k_step_clip}-step, "
-                s += f"g0: {self.initial_g0} "
-                s += f"after {self.start_clip_grad}-th iteration\n"
-            if self.use_spin_raising:
+            s += self._format_optimizer_info()
+            if self.iPenalty:
+                s += f"Penalty alpha: {nqs.module.alpha.tolist()}\n"
+                s += f"Penalty beta: {nqs.module.beta.tolist()}\n"
+            elif self.use_spin_raising:
                 s += f"penalty S-S+ coeff: {self.spin_raising_coeff:.5f}, "
                 s += f"only output: {self.only_output_spin_raising}, "
                 s += f"Notice: print 'S-S+' not 'c1 * S-S+'\n"
@@ -226,6 +225,60 @@ class BaseVMCOptimizer(ABC):
             from .other.padasam import pAdaSAM
 
             self.padasam = pAdaSAM(self.opt)
+        self.log_parameter_updates = True
+
+    def _format_optimizer_info(self) -> str:
+        info = getattr(self, "_gradient_info", "")
+        info += f"\nOptimizer:\n{self.opt}\n\n"
+        if not self.use_clip_grad:
+            return info + "Gradient clipping: None\n"
+        bound = "max_grad_norm" if self.clip_grad_method == "L2" else "max_grad_value"
+        info += (
+            f"Gradient clipping (\n    method: {self.clip_grad_method}\n"
+            f"    {bound}: {self.initial_g0}\n    start_clip_grad: {self.start_clip_grad}\n"
+        )
+        if self.clip_grad_scheduler is not None:
+            info += f"    clip_grad_scheduler: {self.clip_grad_scheduler}\n"
+        if self.use_3sigma and self.clip_grad_method == "L2":
+            info += f"    use_3sigma: True\n    k_step_clip: {self.k_step_clip}\n"
+        return info + ")\n"
+
+    def _restore_mcmc_checkpoint_start(self) -> None:
+        sampler_state = self.sampler.SamplerState
+        checkpoint_last = getattr(self, "sampler_last", None)
+        if not isinstance(checkpoint_last, Tensor):
+            raise ValueError('MCMC starting="checkpoint" requires checkpoint["sampler_last"]')
+        if checkpoint_last.dtype != torch.uint8:
+            raise ValueError(
+                f'checkpoint["sampler_last"] must use packed torch.uint8, got {checkpoint_last.dtype}'
+            )
+
+        expected_local = sampler_state.params.n_walker * sampler_state.n_replica
+        expected_total = expected_local * self.world_size
+        packed_onv_len = ((sampler_state.sorb - 1) // 64 + 1) * 8
+        if tuple(checkpoint_last.shape) != (expected_total, packed_onv_len):
+            raise ValueError(
+                f"checkpoint sampler_last has shape {tuple(checkpoint_last.shape)}, "
+                f"expected ({expected_total}, packed_onv_len={packed_onv_len}) "
+                f"for world_size={self.world_size}, n_walker={sampler_state.params.n_walker}, "
+                f"n_beta={sampler_state.n_replica}"
+            )
+
+        if self.rank == 0:
+            checkpoint_last = checkpoint_last.to(device=self.device)
+        else:
+            checkpoint_last = None
+        sampler_state.checkpoint_state = scatter_tensor(
+            checkpoint_last,
+            self.device,
+            torch.uint8,
+            world_size=self.world_size,
+        ).contiguous()
+        if self.rank == 0:
+            logger.info(
+                f"Load MCMC starting state ({tuple(sampler_state.checkpoint_state.shape)}) from checkpoint",
+                master=True,
+            )
 
     def read_electron_info(self, info: ElectronInfo) -> None:
         if self.rank == 0:
@@ -279,7 +332,7 @@ class BaseVMCOptimizer(ABC):
         x2 = torch.cat(x2)
         l2_grad = x1.norm().item()
         max_grad = x2.max().item()
-        if self.sampler.use_multi_psi and self.rank == 0:
+        if not self.iPenalty and self.sampler.use_multi_psi and self.rank == 0:
             idx = 0
             for param, key in zip(self.model.parameters(), self.model.state_dict().keys()):
                 if param.grad is not None and "sample" in key:
@@ -376,26 +429,29 @@ class BaseVMCOptimizer(ABC):
         if epoch < self.max_iter - 1:
             if self.kfac is not None:
                 self.kfac.step()
-            dtheta = self._dtheta()
-            dtheta_l2 = torch.linalg.vector_norm(dtheta).item()
-            theta = torch.cat([p.data.view(-1) for p in self.model.parameters()])
+            diagnose = self.log_parameter_updates and self.rank == 0
+            if diagnose:
+                dtheta = self._dtheta()
+                dtheta_l2 = torch.linalg.vector_norm(dtheta).item()
+                theta = torch.cat([p.data.view(-1) for p in self.model.parameters()])
             if self.use_sam:
                 self.padasam.step()
             else:
                 self.opt.step()
-            theta1 = torch.cat([p.data.view(-1) for p in self.model.parameters()])
-            if self.rank == 0:
+            if diagnose or self.use_diis:
+                theta1 = torch.cat([p.data.view(-1) for p in self.model.parameters()])
+            if diagnose:
                 dtheta_opt = theta - theta1
                 dtheta_after = torch.linalg.vector_norm(dtheta_opt).item()
                 angle = self._angle(dtheta, dtheta_opt)
-                theta_angle = self._angle(theta, dtheta_opt)
-                theta_l2 = torch.linalg.vector_norm(theta).item()
-                rel = float("nan") if theta_l2 == 0 else dtheta_after / theta_l2
-                logger.info(
+                # theta_angle = self._angle(theta, dtheta_opt)
+                # theta_l2 = torch.linalg.vector_norm(theta).item()
+                # rel = float("nan") if theta_l2 == 0 else dtheta_after / theta_l2
+                logger.debug(
                     f"|△𝜃| {dtheta_l2:.4e} -> {dtheta_after:.4e} (diff: {dtheta_after - dtheta_l2:.4e}, angle: {angle:.4e}°)",
                     master=True,
                 )
-                logger.info(f"angle(𝜃, △𝜃): {theta_angle:.4e}°, |△𝜃|/|𝜃|: {rel:.4e}", master=True)
+                # logger.info(f"angle(𝜃, △𝜃): {theta_angle:.4e}°, |△𝜃|/|𝜃|: {rel:.4e}", master=True)
             if self.use_diis:
                 lr = self.opt.param_groups[0]["lr"]
                 g = torch.cat([p.grad.view(-1) for p in self.model.parameters()])
@@ -412,6 +468,7 @@ class BaseVMCOptimizer(ABC):
             if self.lr_scheduler is not None:
                 for i, p in enumerate(self.lr_scheduler):
                     self.lr_scheduler[i].step()
+            self._projection_caches.refresh()
         elif self.kfac is not None and hasattr(self.kfac, "flush_pending_factors"):
             self.kfac.flush_pending_factors()
 
@@ -458,6 +515,43 @@ class BaseVMCOptimizer(ABC):
                         "sys_info": sys_info(),
                         "timestamp": time.ctime(),
                         # "target_space": space,
+                    },
+                    checkpoint_file,
+                )
+
+    def save_intermediate(self, epoch: int) -> None:
+        """
+        save the model/opt/lr_scheduler to '.pth' file for resuming calculations
+        """
+
+        last_all = None
+        if hasattr(self.sampler.SamplerState, "last"):
+            last_rank = self.sampler.SamplerState.last
+            if last_rank is not None:
+                last_all = gather_tensor(last_rank, last_rank.device)
+                if self.rank == 0:
+                    last_all = torch.cat(last_all)
+
+        if self.rank == 0:
+            if self.intermediate is not None and epoch > 0 and epoch % self.intermediate == 0:
+                checkpoint_file = f"{self.prefix}-intermediate-{epoch}.pth"
+                logger.info(f"Save model/opt state: -> {checkpoint_file}", master=True)
+
+                if self.lr_scheduler is None:
+                    lr_scheduler = None
+                else:
+                    lr_scheduler = [p.state_dict() for p in self.lr_scheduler]
+
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "model": self.model.state_dict(),
+                        "optimizer": self.opt.state_dict(),
+                        "scheduler": lr_scheduler,
+                        "l2_grad": self.grad_e_lst[0],
+                        "max_grad": self.grad_e_lst[1],
+                        "energy": self.e_lst,
+                        "sampler_last": last_all,
                     },
                     checkpoint_file,
                 )

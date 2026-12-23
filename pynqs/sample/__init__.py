@@ -14,6 +14,7 @@ from .base import (
     PoolParams,
 )
 from .autoregressive import ARSampler
-from .metropolis import MCMCSampler, PTMCSampler
+from .metropolis import MCMCSampler
 from .exact import ExactSampler
 from .hybrid import HybridSampler
+from .penalty import PenaltySampler

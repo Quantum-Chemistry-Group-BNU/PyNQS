@@ -2,6 +2,8 @@
 VMC optimizer
 """
 
-from .optimizer import LMConfig, RGNConfig, SRConfig, VMCOptimizer
+from .config import IterativeConfig, TraceConfig, SRConfig, LMConfig, RGNConfig
+from .optimizer import VMCOptimizer
+from .grad.adamsr import AdamSR
 from .grad.kfac import KFACPreconditioner, PyNQSKFACPreconditioner
 from .base import BaseVMCOptimizer, GD

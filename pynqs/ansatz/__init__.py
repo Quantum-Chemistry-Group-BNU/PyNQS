@@ -7,7 +7,15 @@ from .hybrid.hybrid import HybridWaveFunction
 from .hybrid.hqc import HybridQCWaveFunction
 from .hybrid.multi import MultiPsi
 from .hybrid.alpha import AlphaPsi
-from .hybrid.excited import Excitedwavefunctions, Targetwavefunctions
+from .hybrid.excited import (
+    Excitedwavefunctions,
+    Penaltywavefunctions,
+    AdaptiveAlpha,
+    Targetwavefunctions,
+    wheeler_lambda_c,
+    wheeler_lambda_c_from_energies,
+    wheeler_weights_from_lambda_c,
+)
 from .transformer.mps_transformer import MPSdecoder
 from .rnn.graph_mpsrnn import Graph_MPS_RNN
 from .rnn.mps_rnn import MPS_RNN_2D
@@ -38,7 +46,12 @@ __all__ = [
     "HybridWaveFunction",
     "HybridQCWaveFunction",
     "Excitedwavefunctions",
+    "Penaltywavefunctions",
+    "AdaptiveAlpha",
     "Targetwavefunctions",
+    "wheeler_lambda_c",
+    "wheeler_lambda_c_from_energies",
+    "wheeler_weights_from_lambda_c",
     "MPSdecoder",
     "MPS_RNN_2D",
     "Graph_MPS_RNN",

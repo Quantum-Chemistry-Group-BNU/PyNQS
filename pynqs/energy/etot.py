@@ -17,6 +17,7 @@ from pynqs.stats.mc_stats import operator_statistics
 from pynqs.utils.compile import _unwrap_compiled_module
 from pynqs.utils.enums import ElocMethod
 from pynqs.utils.memorytrack import MemoryTrack
+from pynqs.utils.mixed_precision import mp_eloc_stage
 from pynqs.utils.lut import WavefunctionLUT
 from pynqs.distributed import (
     gather_tensor,
@@ -26,6 +27,7 @@ from pynqs.distributed import (
     scatter_tensor,
     all_reduce_tensor,
 )
+
 from pynqs.utils.public_function import (
     SpinProjection,
     spin_flip_onv,
@@ -37,6 +39,7 @@ from pynqs.libs.C_extension import unpackbits, wavefunction_lut
 from pynqs.config import dtype_config
 from pynqs.utils.tensor_typing import Float, Int, UInt8
 from .eloc import local_energy
+from .reduced import supports_reduced
 
 
 @dataclass
@@ -59,6 +62,16 @@ class ElocParams:
     use_compile: bool = True
     """compile model"""
     compile_kwargs: dict = field(default_factory=lambda: {"dynamic": True, "fullgraph": True})
+    pad_to_fp_batch: bool = False
+    """pad ansatz forwards to ``fp_batch`` so compiled models reuse one batch shape"""
+
+    delayed_kets: bool = False
+    """REDUCE: reconstruct selected CUDA kets and sum contributions by parent."""
+    sparse_spin: bool = False
+    """REDUCE: share amplitudes with the standard unit S- S+ observable."""
+
+    mixed_precision: bool = False
+    """Use FP16 orbital linears during ELOC. Evaluate both sides of the ratio without a LUT."""
 
     def __repr__(self) -> str:
         lines = [f"{type(self).__name__}:\n("]
@@ -237,6 +250,7 @@ def calculate_energy(
     eps_sample = eloc_param.eps_sample
     use_compile = eloc_param.use_compile
     compile_kwargs = eloc_param.compile_kwargs
+    pad_to_fp_batch = eloc_param.pad_to_fp_batch and use_compile
     rank = get_rank()
     if operator_prefix is None:
         operator_prefix = ""
@@ -253,38 +267,50 @@ def calculate_energy(
     ansatz = model
 
     if not only_AD:
-        if h1e_spin is None and h2e_spin is None:
+        sparse_spin = (
+            eloc_param.sparse_spin
+            and reduce_psi
+            and supports_reduced(model, dtype, use_multi_psi, use_spin_flip)
+        )
+        if not sparse_spin and h1e_spin is None and h2e_spin is None:
             use_spin_raising = False
 
-        if use_compile:
-            ansatz = torch.compile(model, **compile_kwargs)
-        # ansatz = model # if use 'GraphMPS' from pynqs.ansatz.rnn import Graph_MPS
-        eloc, sloc = total_energy(
-            sample,
-            nbatch,
-            fp_batch,
-            h1e=h1e,
-            h2e=h2e,
-            ansatz=ansatz,
-            sorb=sorb,
-            nele=nele,
-            noa=noa,
-            nob=nob,
-            use_spin_raising=use_spin_raising,
-            h1e_spin=h1e_spin,
-            h2e_spin=h2e_spin,
-            WF_LUT=WF_LUT,
-            use_unique=use_unique,
-            dtype=dtype,
-            eps=eps,
-            eps_sample=eps_sample,
-            use_sample_space=use_sample_space,
-            alpha=1.5,
-            use_multi_psi=use_multi_psi,
-            reduce_psi=reduce_psi,
-            use_spin_flip=use_spin_flip,
-            extra_norm=extra_norm,
-        )
+        if eloc_param.mixed_precision:
+            if use_sample_space:
+                raise ValueError("SAMPLE_SPACE requires a LUT and cannot use mixed-precision ELOC")
+            WF_LUT = None
+        with mp_eloc_stage(model, enabled=eloc_param.mixed_precision):
+            if use_compile:
+                ansatz = torch.compile(model, **compile_kwargs)
+            eloc, sloc = total_energy(
+                sample,
+                nbatch,
+                fp_batch,
+                h1e=h1e,
+                h2e=h2e,
+                ansatz=ansatz,
+                sorb=sorb,
+                nele=nele,
+                noa=noa,
+                nob=nob,
+                use_spin_raising=use_spin_raising,
+                h1e_spin=h1e_spin,
+                h2e_spin=h2e_spin,
+                WF_LUT=WF_LUT,
+                use_unique=use_unique,
+                dtype=dtype,
+                eps=eps,
+                eps_sample=eps_sample,
+                use_sample_space=use_sample_space,
+                alpha=1.5,
+                use_multi_psi=use_multi_psi,
+                reduce_psi=reduce_psi,
+                use_spin_flip=use_spin_flip,
+                extra_norm=extra_norm,
+                pad_to_fp_batch=pad_to_fp_batch,
+                delayed_kets=eloc_param.delayed_kets,
+                sparse_spin=sparse_spin,
+            )
     else:
         eloc = torch.zeros(sample.size(0), device=device, dtype=dtype)
         sloc = torch.zeros_like(eloc)
@@ -296,6 +322,8 @@ def calculate_energy(
 
         all_reduce_tensor(eloc_matrix)
         all_reduce_tensor(sloc_matrix)
+
+        ansatz_mod.log_eloc_samples(eloc_matrix, eloc)
 
         # evals = torch.diag(eloc_matrix)
         # svals = torch.diag(sloc_matrix)
@@ -393,7 +421,7 @@ def eloc_clipping(
     var = var.sum()
     all_reduce_tensor(var)
 
-    if get_rank == 0:
+    if get_rank() == 0:
         logger.info(f"eloc-MAD: {var}", master=True)
     clipped_local_e = torch.clamp(
         local_energies,
@@ -428,6 +456,9 @@ def total_energy(
     use_multi_psi: bool = False,
     use_spin_flip: bool = False,
     extra_norm: Optional[Tensor] = None,
+    pad_to_fp_batch: bool = False,
+    delayed_kets: bool = False,
+    sparse_spin: bool = False,
 ) -> tuple[Tensor, Tensor]:
     r"""
 
@@ -443,6 +474,13 @@ def total_energy(
     device = x.device
     rank = get_rank()
     ansatz_mod = _unwrap_compiled_module(ansatz)
+    sparse_spin = (
+        sparse_spin
+        and use_spin_raising
+        and reduce_psi
+        and not use_sample_space
+        and supports_reduced(ansatz_mod, dtype, use_multi_psi, use_spin_flip)
+    )
     if isinstance(ansatz_mod, Excitedwavefunctions):
         NES_K = len(ansatz_mod.single_ansatz)
         psi = torch.zeros((dim // NES_K,), device=device).to(dtype)
@@ -473,7 +511,7 @@ def total_energy(
     onv_idx_lst = split_batch_idx(dim, min_batch=nbatch * NES_K)
 
     def _ansatz_batch(x: Tensor, func: Callable[[Tensor], Tensor]) -> Tensor:
-        return ansatz_batch(func, x, fp_batch, sorb, device, dtype)
+        return ansatz_batch(func, x, fp_batch, sorb, device, dtype, pad_to_batch=pad_to_fp_batch)
 
     if rank == 0:
         s = f"eloc: nbatch: {nbatch}, dim: {dim//NES_K}, split: {len(idx_lst)}"
@@ -481,7 +519,7 @@ def total_energy(
         logger.info(s, master=True)
 
     time_lst = []
-    with MemoryTrack(device) as track:
+    with MemoryTrack(device, "Eloc") as track:
         begin = 0
         onv_begin = 0
         for i in range(len(idx_lst)):
@@ -501,7 +539,9 @@ def total_energy(
                 dtype=dtype,
                 fp_batch=fp_batch,
                 WF_LUT=WF_LUT,
-                use_spin_raising=False if reduce_psi else use_spin_raising,
+                use_spin_raising=sparse_spin if reduce_psi else use_spin_raising,
+                delayed_kets=delayed_kets,
+                sparse_spin=sparse_spin,
                 h1e_spin=h1e_spin,
                 h2e_spin=h2e_spin,
                 use_unique=use_unique,
@@ -515,9 +555,7 @@ def total_energy(
                 extra_norm=extra_norm,
                 use_spin_flip=use_spin_flip,
             )
-            if reduce_psi and use_spin_raising:
-                # This Graph-MPSRNN implementation shows timing results.
-                # For production use, enable sample-space.
+            if reduce_psi and use_spin_raising and not sparse_spin:
                 _sloc, _, _, _x_time = local_energy(
                     ons,
                     h1e_spin,

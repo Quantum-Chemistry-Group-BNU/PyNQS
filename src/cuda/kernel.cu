@@ -8,6 +8,7 @@
 #include "kernel.h"
 #include "onstate_cuda.h"
 #include <curand_kernel.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include "../common/default.h"
 
@@ -191,7 +192,8 @@ __host__ void squant::get_merged_cuda(const unsigned long *bra, int16_t *merged,
   dim3 blockDim(256);
   dim3 gridDim((nbatch + blockDim.x - 1) / blockDim.x);
   get_merged_ovlst_kernel<MAX_SORB_LEN>
-      <<<gridDim, blockDim>>>(bra, merged, sorb, nele, nbatch);
+      <<<gridDim, blockDim, 0, c10::cuda::getCurrentCUDAStream()>>>(
+          bra, merged, sorb, nele, nbatch);
   cudaError_t cudaStatus = cudaGetLastError();
   HANDLE_ERROR(cudaStatus);
 }
@@ -260,40 +262,75 @@ get_comb_SD_fused_kernel(unsigned long *bra, unsigned long *comb,
                          const int nbatch, const int ncomb) {
   __shared__ int _merged_sh[MAX_SORB_LEN * 64];
   __shared__ unsigned long n0[MAX_SORB_LEN];
-  int64_t idn = blockIdx.x * blockDim.x + threadIdx.x;
-  const int _comb_thread = (ncomb - 1) / blockDim.x + 1;
-  const int idx = blockIdx.x / _comb_thread;
-  if (idx >= nbatch)
+  const int blocks = (ncomb - 1) / blockDim.x + 1;
+  const int64_t row = blockIdx.x / blocks;
+  if (row >= nbatch)
     return;
-  if (threadIdx.x < sorb) {
-    _merged_sh[threadIdx.x] = merged[idx * sorb + threadIdx.x];
-  }
-  if (threadIdx.x == 0) {
-#pragma unroll
-    for (int i = 0; i < _len; i++) {
-      // n0[i] = comb[idx * ncomb * _len + i];
-      n0[i] = bra[idx * _len + i];
-    }
-  }
+  if (threadIdx.x < sorb)
+    _merged_sh[threadIdx.x] = merged[row * sorb + threadIdx.x];
+  if (threadIdx.x < _len)
+    n0[threadIdx.x] = bra[row * _len + threadIdx.x];
   __syncthreads();
 
-  int idy = idn - idx * (_comb_thread * blockDim.x);
-  if (idy >= ncomb)
+  const int col = (blockIdx.x % blocks) * blockDim.x + threadIdx.x;
+  if (col >= ncomb)
     return;
-  // auto n0 = &comb[idx * ncomb * _len];
-  if (idy == 0) {
+  const int64_t slot = row * ncomb + col;
+  auto *out = comb ? comb + slot * _len : nullptr;
+  if (col == 0) {
+    if (out) {
 #pragma unroll
-    for (int i = 0; i < _len; i++) {
-      comb[idx * ncomb * _len + i] = n0[i];
+      for (int i = 0; i < _len; i++)
+        out[i] = n0[i];
     }
-    Hmat[idx * ncomb] =
-        squant::get_Hii_cuda(n0, n0, h1e, h2e, sorb, noA + noB, _len);
+    Hmat[slot] = squant::get_Hii_cuda(n0, n0, h1e, h2e, sorb, noA + noB, _len);
   } else {
-    Hmat[idx * ncomb + idy] = squant::get_comb_SD_fused_cuda(
-        &comb[idx * ncomb * _len + idy * _len], _merged_sh, h1e, h2e, n0,
-        idy - 1, sorb, _len, noA, noB);
+    Hmat[slot] = squant::get_comb_SD_fused_cuda(
+        out, _merged_sh, h1e, h2e, n0, col - 1, sorb, _len, noA, noB);
   }
 }
+
+// Same flat slot numbering as the fused enumeration. Column zero is the bra.
+__global__ void reconstruct_kets_kernel(
+    const unsigned long *bra, const int16_t *merged, const int64_t *slots,
+    unsigned long *out, int sorb, int noA, int noB, int ncomb, int64_t rows, int64_t count) {
+  const int64_t t = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (t >= count)
+    return;
+  if (slots[t] < 0 || slots[t] >= rows * ncomb) {
+    CUDA_KERNEL_ASSERT(false);
+    return;
+  }
+  const int64_t row = slots[t] / ncomb;
+  const int col = slots[t] % ncomb;
+  unsigned long ket[MAX_SORB_LEN];
+#pragma unroll
+  for (int i = 0; i < MAX_SORB_LEN; ++i)
+    ket[i] = bra[row * MAX_SORB_LEN + i];
+  if (col) {
+    int ids[5] = {};
+    squant::unpack_SinglesDoubles_cuda(sorb, noA, noB, col - 1, ids);
+    // The last two indices coincide for a single excitation.
+    for (int j = 0; j < 4; ++j) {
+      const int orb = merged[row * sorb + ids[j]];
+      BIT_FLIP(ket[orb / 64], orb % 64);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < MAX_SORB_LEN; ++i)
+    out[t * MAX_SORB_LEN + i] = ket[i];
+}
+
+__host__ void squant::reconstruct_kets_cuda(
+    const unsigned long *bra, const int16_t *merged, const int64_t *slots,
+    unsigned long *out, int sorb, int noA, int noB, int64_t rows, int64_t count) {
+  const int ncomb = get_Num_SinglesDoubles_cuda(sorb, noA, noB) + 1;
+  reconstruct_kets_kernel<<<(count + 255) / 256, 256, 0,
+                            c10::cuda::getCurrentCUDAStream()>>>(
+      bra, merged, slots, out, sorb, noA, noB, ncomb, rows, count);
+  HANDLE_ERROR(cudaGetLastError());
+}
+
 template <typename T>
 __host__ void squant::get_comb_fused_cuda(
     unsigned long *bra, unsigned long *comb, const int16_t *merged,
@@ -301,8 +338,9 @@ __host__ void squant::get_comb_fused_cuda(
     const int noA, const int noB, const int nbatch, const int ncomb) {
   dim3 blockDim(256);
   dim3 gridDim(nbatch * ((ncomb - 1) / blockDim.x + 1));
-  get_comb_SD_fused_kernel<MAX_SORB_LEN, T><<<gridDim, blockDim>>>(
-      bra, comb, merged, h1e, h2e, Hmat, sorb, noA, noB, nbatch, ncomb);
+  get_comb_SD_fused_kernel<MAX_SORB_LEN, T>
+      <<<gridDim, blockDim, 0, c10::cuda::getCurrentCUDAStream()>>>(
+          bra, comb, merged, h1e, h2e, Hmat, sorb, noA, noB, nbatch, ncomb);
   cudaError_t cudaStatus = cudaGetLastError();
   HANDLE_ERROR(cudaStatus);
 }

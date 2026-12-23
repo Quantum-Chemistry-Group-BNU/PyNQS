@@ -70,7 +70,7 @@ class HybridSampler(MCMCSampler):
             NES_K,
         )
 
-        if ("aux" in mcmc_params.starting) or (mcmc_params.prob_use_aux > 1e-8):
+        if (mcmc_params.starting == "aux") or (mcmc_params.prob_use_aux > 1e-8):
             self.use_mps = True
             if mcmc_params.aux_sample_batch is None:
                 mcmc_params.aux_sample_batch = mcmc_params.n_walker * 100
@@ -139,21 +139,8 @@ class HybridSampler(MCMCSampler):
         compile_kwargs = self.mcmc_params.compile_kwargs
         # change random seed in every iteration
         setup_seed(seed + epoch)
-
-        if self.mcmc_params.starting == "random":
-            current_state = get_random_states(self, n_walker)
-        elif self.mcmc_params.starting == "last":
-            if self.last is None:
-                self.last = get_random_states(self, n_walker)
-            current_state = self.last
-        elif self.mcmc_params.starting == "aux-last":
-            if self.last is None:
-                _, self.last, __ = self.get_ar_sample()
-            current_state = self.last
-        elif self.mcmc_params.starting == "aux":
-            _, current_state, __ = self.get_ar_sample()
-        else:
-            raise NotImplementedError(f"Not support {self.mcmc_params.starting}")
+        therm_step = self._therm_step(epoch, therm_step)
+        current_state = self._current_state(n_walker)
 
         x_current = unpackbits(current_state, self.sorb)
         psi_current = self.model(x_current)

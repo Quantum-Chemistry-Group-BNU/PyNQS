@@ -142,6 +142,20 @@ def get_comb_hij_fused(
     ...
 
 
+def get_hij_only(
+    bra: Tensor, h1e: Tensor, h2e: Tensor, sorb: int, nele: int, noA: int, noB: int
+) -> Tuple[Tensor, Tensor]:
+    """CUDA. Return Hij and the int16 occupied/virtual lists."""
+    ...
+
+
+def reconstruct_kets(
+    bra: Tensor, merged: Tensor, slots: Tensor, sorb: int, noA: int, noB: int
+) -> Tensor:
+    """Reconstruct selected CUDA kets in flat int64 slot order, including repeats."""
+    ...
+
+
 def spin_flip_rand(
     bra: Tensor,
     sorb: int,

@@ -37,15 +37,19 @@ def lazy_wrap_compiled(
     compile_kwargs = compile_kwargs or {}
 
     def decorator(fn):
-        wrapped_attr_name = f"_wrapped__{fn.__name__}"
+        wrapped_attr_name = f"_wrapped__{getattr(fn, '__name__', type(fn).__name__)}"
 
         @wraps(fn)
         def wrapper(*args, **kwargs):
             wrapped_fn = getattr(wrapper, wrapped_attr_name, None)
             if wrapped_fn is None:
+                # NOTE: ``torch.no_grad()(fn)`` mints a *new* code object on every
+                # decoration (torch >= 2.9), so compiling that wrapper makes Dynamo
+                # re-specialise ``wrap_inline.inner`` once per wrapper instance and it
+                # eventually trips ``torch._dynamo.config.recompile_limit``. Compile the
+                # raw ``fn`` (stable code object for closures of the same factory) and
+                # disable grad around the call instead.
                 wrapped_fn = fn
-                if use_no_grad:
-                    wrapped_fn = torch.no_grad()(wrapped_fn)
                 if use_compile:
                     try:
                         wrapped_fn = torch.compile(wrapped_fn, **compile_kwargs)
@@ -55,6 +59,9 @@ def lazy_wrap_compiled(
                         else:
                             raise
                 setattr(wrapper, wrapped_attr_name, wrapped_fn)
+            if use_no_grad:
+                with torch.no_grad():
+                    return wrapped_fn(*args, **kwargs)
             return wrapped_fn(*args, **kwargs)
 
         return wrapper

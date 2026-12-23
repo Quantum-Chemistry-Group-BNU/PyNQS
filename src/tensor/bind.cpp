@@ -343,6 +343,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("h1e"), py::arg("h2e"), py::arg("sorb"), py::arg("nele"),
         py::arg("noA"), py::arg("noB"),
         "Fused get_comb_tensor and get_hij_torch, support Float32 and Double");
+#ifdef GPU
+  m.def("get_hij_only",
+        [](const Tensor &bra, const Tensor &h1e, const Tensor &h2e,
+           int sorb, int nele, int noA, int noB) {
+          return get_comb_tensor_fused_cuda(bra, sorb, nele, noA, noB,
+                                            h1e, h2e, true);
+        },
+        py::arg("bra"), py::arg("h1e"), py::arg("h2e"), py::arg("sorb"),
+        py::arg("nele"), py::arg("noA"), py::arg("noB"));
+  m.def("reconstruct_kets", &reconstruct_kets_cuda, py::arg("bra"),
+        py::arg("merged"), py::arg("slots"), py::arg("sorb"),
+        py::arg("noA"), py::arg("noB"));
+#endif
   m.def("unpackbits", &unpackbits, py::arg("bra"), py::arg("sorb"),
         "unpack onv bytes to float/double occupation bits (0: unoccupied, 1: "
         "occupied) using numpy.unpackbits(..., bitorder='little') semantics "

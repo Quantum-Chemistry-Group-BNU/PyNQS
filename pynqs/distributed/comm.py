@@ -1,9 +1,7 @@
-import sys
 import torch
 import torch.distributed as dist
 import math
 
-from typing import List, Union
 from torch import Tensor
 
 
@@ -62,9 +60,14 @@ def all_reduce_tensor(
     for tensor in tensor_list:
         if not in_place:
             tensor = tensor.clone()
-        dist.all_reduce(tensor, op, async_op=True)
-        dist.barrier()
-        # tensor.div_(world_size)
+        # The synchronous collective orders consumers on the current stream.
+        if tensor.layout == torch.strided and not tensor.is_contiguous():
+            packed = tensor.contiguous()
+            dist.all_reduce(packed, op)
+            with torch.no_grad():
+                tensor.copy_(packed)
+        else:
+            dist.all_reduce(tensor, op)
 
         if not in_place:
             tensors_clone.append(tensor)
@@ -73,92 +76,51 @@ def all_reduce_tensor(
         return tensors_clone
 
 
+def _broadcast_shape(tensor: Tensor | None, device: torch.device, master_rank: int) -> tuple[int, ...]:
+    """Share the entire shape, including the row count, without reading a sample."""
+    source = get_rank() == master_rank
+    ndim = torch.tensor(tensor.ndim if source else 0, device=device, dtype=torch.int64)
+    dist.broadcast(ndim, src=master_rank)
+    n = tensor.ndim if source else int(ndim.item())
+    if not n:
+        return ()
+    if source:
+        shape = torch.tensor(tensor.shape, device=device, dtype=torch.int64)
+    else:
+        shape = torch.empty(n, device=device, dtype=torch.int64)
+    dist.broadcast(shape, src=master_rank)
+    return tuple(tensor.shape) if source else tuple(shape.tolist())
+
+
 def scatter_tensor(
-    tensor: Tensor,
+    tensor: Tensor | None,
     device: torch.device,
     dtype: torch.dtype,
     world_size: int | None = None,
     master_rank: int = 0,
 ) -> Tensor:
-    """
-    Gathers tensor(1D, 2D, ...) of different lengths across multiple gpus in master rank
-    Notice: the others dims(>0) must be the same.
-    k, res = divmod(tensor.size(0), world_size)
-    1. broadcast split batch/other_dim
-    2. broadcast other shape
-    3. pad tensor to batch * world_size using zeros/constants.
-    4. scatter tensor
-    5. Unpad the added zeros/constants using sizes found in step 1.
-
-    Parameters
-    ----------
-        tensor : Tensor
-        device : current gpu device
-        dtype: the dtype of tensor
-        world_size : world size, default: 1
-        master_rank: the master rank, default: 0
-
-    Returns
-    -------
-        data: scatter data
-    """
+    """Scatter rows in rank order, assigning one extra row to each of the first remainder ranks."""
     if world_size is None:
         world_size = get_world_size()
-
     if world_size == 1:
         return tensor
 
-    # tensor in master rank, other rank is None
-    split_batch = torch.ones(world_size, device=device, dtype=torch.int64)
-    other_dim = torch.zeros(1, device=device, dtype=torch.int64)
-    if get_rank() == master_rank:
-        k, res = divmod(tensor.shape[0], world_size)
-        split_batch.fill_(k)
-        split_batch[:res].add_(1)
-        other_dim[0] = tensor[0].dim()
-    dist.broadcast(other_dim, src=master_rank, async_op=True)
-    dist.broadcast(split_batch, src=master_rank, async_op=True)
-    dist.barrier()
+    shape = _broadcast_shape(tensor, device, master_rank)
+    if not shape:
+        raise ValueError("scatter_tensor requires a row dimension")
+    if shape[0] == 0:
+        return torch.empty(shape, device=device, dtype=dtype)
 
-    other_shape_tensor = torch.zeros(other_dim[0], device=device, dtype=torch.int64)
-
-    if get_rank() == master_rank:
-        other_shape_tensor = torch.tensor(tensor[0].shape, device=device)
-    dist.broadcast(other_shape_tensor, src=master_rank, async_op=True)
-    dist.barrier()
-
-    other_shape = tuple(other_shape_tensor.to("cpu").tolist())
-
-    if len(other_shape) == 0:
-        data = torch.zeros(split_batch[0], dtype=dtype, device=device)
-    else:
-        data = torch.zeros(split_batch[0], *other_shape, dtype=dtype, device=device)
-    if get_rank() == master_rank:
-        # size_diff = res
-        if res:
-            size_diff = world_size - res
-            if len(other_shape) == 0:
-                padding = torch.zeros(1, device=device, dtype=tensor.dtype)
-            else:
-                padding = torch.zeros(1, *other_shape, device=device, dtype=tensor.dtype)
-            # tensor = torch.cat((tensor, padding))
-            tmp = tensor.split(split_size=split_batch.tolist(), dim=0)
-            scatter_data = []
-            for i in range(world_size):
-                if i < res:
-                    scatter_data.append(tmp[i])
-                else:
-                    scatter_data.append(torch.cat((tmp[i], padding)))
-            del tmp
-        else:
-            scatter_data = list(tensor.split(split_batch[0], dim=0))
-    else:
-        scatter_data = None
-
-    dist.scatter(data, scatter_data, src=master_rank)
-    # remove zeros
-    data = data[: split_batch[get_rank()]]
-    return data
+    rank = get_rank()
+    base, remainder = divmod(shape[0], world_size)
+    width = base + int(remainder > 0)
+    data = torch.empty((width, *shape[1:]), device=device, dtype=dtype)
+    parts = None
+    if rank == master_rank:
+        source = tensor.to(device=device, dtype=dtype)
+        parts = [_pad_dim0(part, width) for part in source.tensor_split(world_size, dim=0)]
+    dist.scatter(data, parts, src=master_rank)
+    return data[: base + int(rank < remainder)]
 
 
 def broadcast_tensor(
@@ -177,37 +139,47 @@ def broadcast_tensor(
     if get_world_size() == 1:
         return tensor
 
-    is_complex: bool = dtype in (torch.complex128, torch.complex64, torch.complex32)
-
-    # broadcast dim
-    tensor_dim = torch.zeros(1, device=device, dtype=torch.int64)
+    shape = _broadcast_shape(tensor, device, master_rank)
     if get_rank() == master_rank:
-        tensor_dim[0] = tensor.dim()
-    dist.broadcast(tensor_dim, src=master_rank, async_op=True)
-    dist.barrier()
-
-    # broadcast shape
-    tensor_shape = torch.zeros(tensor_dim[0], device=device, dtype=torch.int64)
-    if get_rank() == master_rank:
-        tensor_shape = torch.tensor(tensor.shape, device=device, dtype=torch.int64)
-    dist.broadcast(tensor_shape, src=master_rank, async_op=True)
-    dist.barrier()
-    shape = tuple(tensor_shape.to("cpu").tolist())
-
-    if get_rank() == master_rank:
-        assert isinstance(tensor.data, Tensor)
-        tensor = tensor.to(dtype=dtype)
+        tensor = tensor.to(device=device, dtype=dtype).contiguous()
     else:
         assert tensor is None
         tensor = torch.empty(shape, dtype=dtype, device=device)
 
-    if is_complex:
-        tensor = torch.view_as_real(tensor)
-
-    dist.broadcast(tensor, src=master_rank)
-    if is_complex:
-        tensor = torch.view_as_complex(tensor)
+    if tensor.is_complex():
+        tensor = tensor.resolve_conj()
+        dist.broadcast(torch.view_as_real(tensor), src=master_rank)
+    else:
+        dist.broadcast(tensor, src=master_rank)
     return tensor
+
+
+def _gather_dim0_sizes(size: int, device: torch.device, world_size: int) -> list[int]:
+    """Exchange current rank lengths once for tensors sharing the same rows."""
+    if world_size == 1:
+        return [size]
+    local = torch.tensor(size, device=device, dtype=torch.int64)
+    sizes = [torch.empty_like(local) for _ in range(world_size)]
+    dist.all_gather(sizes, local)
+    return torch.stack(sizes).tolist()
+
+
+def _pad_dim0(tensor: Tensor, width: int) -> Tensor:
+    missing = width - tensor.size(0)
+    if missing:
+        padding = tensor.new_zeros((missing, *tensor.shape[1:]))
+        tensor = torch.cat((tensor, padding))
+    return tensor.contiguous()
+
+
+def _all_gather_dim0(tensor: Tensor, sizes: list[int]) -> list[Tensor]:
+    """Gather rows in rank order using lengths exchanged by the caller."""
+    if len(sizes) == 1:
+        return [tensor]
+    padded = _pad_dim0(tensor, max(sizes))
+    gathered = [torch.empty_like(padded) for _ in sizes]
+    dist.all_gather(gathered, padded)
+    return [item[:size] for item, size in zip(gathered, sizes)]
 
 
 def gather_tensor(
@@ -240,44 +212,19 @@ def gather_tensor(
     if world_size == 1:
         return [tensor]
 
-    local_size = torch.tensor(tensor.size()[0], device=device)
-    is_complex: bool = tensor.is_complex()
-    all_size = [torch.zeros_like(local_size) for _ in range(world_size)]
-    dist.all_gather(all_size, local_size)
-    dist.barrier()
-    max_batch = max(all_size)
+    sizes = _gather_dim0_sizes(tensor.size(0), device, world_size)
+    padded = _pad_dim0(tensor, max(sizes))
+    if tensor.is_complex():
+        padded = torch.view_as_real(padded.resolve_conj())
+    if get_rank() != master_rank:
+        dist.gather(padded, dst=master_rank)
+        return None
 
-    if tensor.dim() >= 2:
-        other_shape = tuple(torch.tensor(tensor.shape).tolist()[1:])
-    else:
-        other_shape = ()
-
-    size_diff = max_batch.item() - local_size.item()
-    if size_diff:
-        padding = torch.zeros(size_diff, *other_shape, device=device, dtype=tensor.dtype)
-        tensor = torch.cat((tensor, padding))
-
-    if get_rank() == master_rank:
-        # gather dose not support complex-tensor
-        if is_complex:
-            tensor = torch.view_as_real(tensor)
-        all_tensor_padded = [torch.zeros_like(tensor) for _ in range(world_size)]
-        dist.gather(tensor, gather_list=all_tensor_padded, dst=master_rank)
-    else:
-        if is_complex:
-            tensor = torch.view_as_real(tensor)
-        all_tensor_padded = None
-        dist.gather(tensor, gather_list=[], dst=master_rank)
-
-    if get_rank() == master_rank:
-        all_tensor = []
-        for tensor, size in zip(all_tensor_padded, all_size):
-            if is_complex:
-                tensor = torch.view_as_complex(tensor)
-            all_tensor.append(tensor[:size])
-    else:
-        all_tensor = None
-    return all_tensor
+    gathered = [torch.empty_like(padded) for _ in sizes]
+    dist.gather(padded, gather_list=gathered, dst=master_rank)
+    if tensor.is_complex():
+        gathered = [torch.view_as_complex(item) for item in gathered]
+    return [item[:size] for item, size in zip(gathered, sizes)]
 
 
 def all_gather_tensor(
@@ -313,28 +260,8 @@ def all_gather_tensor(
 
     if world_size == 1:
         return [tensor]
-
-    local_batch = torch.tensor(tensor.size()[0], device=device)
-    all_batch = [torch.zeros_like(local_batch) for _ in range(world_size)]
-    dist.all_gather(all_batch, local_batch)
-    max_batch = max(all_batch)
-
-    if tensor.dim() >= 2:
-        other_shape = tuple(torch.tensor(tensor.shape).tolist()[1:])
-    else:
-        other_shape = ()
-
-    size_diff = max_batch.item() - local_batch.item()
-    if size_diff:
-        padding = torch.zeros(size_diff, *other_shape, device=device, dtype=tensor.dtype)
-        tensor = torch.cat((tensor, padding))
-
-    all_tensor_padded = [torch.zeros_like(tensor) for _ in range(world_size)]
-    dist.all_gather(all_tensor_padded, tensor)
-    all_tensor = []
-    for tensor, size in zip(all_tensor_padded, all_batch):
-        all_tensor.append(tensor[:size])
-    return all_tensor
+    sizes = _gather_dim0_sizes(tensor.size(0), device, world_size)
+    return _all_gather_dim0(tensor, sizes)
 
 
 class SyncFunction(torch.autograd.Function):

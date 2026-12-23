@@ -20,7 +20,7 @@ from pynqs.distributed import get_rank
 class LayerNorm(nn.Module):
     """LayerNorm but with an optional bias. PyTorch doesn't support simply bias=False"""
 
-    def __init__(self, ndim, bias, dtype):
+    def __init__(self, ndim, bias, dtype=None):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(ndim, dtype=dtype))
         self.bias = nn.Parameter(torch.zeros(ndim, dtype=dtype)) if bias else None

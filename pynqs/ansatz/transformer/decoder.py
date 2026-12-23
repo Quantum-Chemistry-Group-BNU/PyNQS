@@ -786,6 +786,40 @@ class DecoderWaveFunction(nn.Module):
         logger.info(f"Select-CI-det: {self.time_select:.3f}ms")
         return wf
 
+    def forward_log_prob(self, x: Tensor) -> Tensor:
+        """Return the normalized amplitude log-probability without exponentiating it."""
+        if self.norm_method != 0:
+            raise ValueError("forward_log_prob requires norm_method=0")
+        if x.dim() not in (1, 2):
+            raise ValueError(f"x must be one- or two-dimensional, got shape {tuple(x.shape)}")
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+        if x.numel() == 0:
+            return torch.zeros(0, **self.factory_kwargs)
+
+        self.time_select = 0.0
+        x = x.long()
+        nbatch = x.size(0)
+        num_up = torch.zeros(nbatch, device=self.device, dtype=torch.int64)
+        num_down = torch.zeros(nbatch, device=self.device, dtype=torch.int64)
+        log_prob = torch.zeros(nbatch, **self.factory_kwargs)
+        amp = self._get_conditional_output(x, i_th=self.sorb // 2 - 1, ret_phase=False)[0]
+
+        for k in range(0, self.sorb, 2):
+            amp_mask = self.symmetry_mask(k=k, num_up=num_up, num_down=num_down)
+            amp_mask *= self.orth_mask(states=x[:, :k], k=k, num_up=num_up, num_down=num_down)
+            conditional = self.apply_activations(
+                amp_k=amp[:, k // 2, :],
+                phase_k=None,
+                amp_mask=amp_mask,
+            )[0]
+            index = self.state_to_int(x[:, k : k + 2]).view(-1, 1)
+            log_prob += conditional.gather(1, index).view(-1)
+            num_up.add_(x[:, k])
+            num_down.add_(x[:, k + 1])
+
+        return log_prob + 0.0 * self.global_phase.phi.sum()
+
     @torch.no_grad()
     def state_to_int(self, x: Tensor, value=-1, sites: int = 2) -> Tensor:
         """

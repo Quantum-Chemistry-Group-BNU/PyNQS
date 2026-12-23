@@ -971,7 +971,7 @@ class Graph_MPS(nn.Module):
 
     #     # Nan -> 0.0, if exact optimization and use CI-NQS
     #     # sample-phase
-    #     extra_phase = permute_sgn_compile(self.exchange_order, target.long(), self.nqubits).to(dtype)
+    #     extra_phase = permute_sgn(self.exchange_order, target.long(), self.nqubits).to(dtype)
     #     psi = psi * extra_phase
     #     # breakpoint()
     #     # torch.save(extra_phase,"extra_phase.pth")
@@ -1069,7 +1069,7 @@ class Graph_MPS(nn.Module):
 
         # Nan -> 0.0, if exact optimization and use CI-NQS
         # sample-phase
-        # extra_phase = permute_sgn_compile(self.exchange_order, target.long(), self.nqubits).to(dtype)
+        # extra_phase = permute_sgn(self.exchange_order, target.long(), self.nqubits).to(dtype)
         # psi = psi * extra_phase
         # breakpoint()
         # torch.save(extra_phase,"extra_phase.pth")
@@ -1078,7 +1078,7 @@ class Graph_MPS(nn.Module):
     def forward(self, x):
         x = x.to(self.param_dtype)
         psi, target, dtype = self.forward_before_permute(x)
-        extra_phase = permute_sgn_compile(self.exchange_order, target.long(), self.nqubits).to(dtype)
+        extra_phase = permute_sgn(self.exchange_order, target.long(), self.nqubits).to(dtype)
         psi = psi * extra_phase
         # breakpoint()
         # torch.save(extra_phase,"extra_phase.pth")
@@ -1342,7 +1342,7 @@ class Graph_MPS(nn.Module):
         psi = psi_amp * phi
         # sample-phase
         # the extra phase is the order of change the sample order to natural order(i.e. 0,1,2,...)
-        extra_phase = permute_sgn_compile(self.exchange_order, sample_unique.long(), self.nqubits).to(dtype)
+        extra_phase = permute_sgn(self.exchange_order, sample_unique.long(), self.nqubits).to(dtype)
         psi = psi * extra_phase
         # for cal. the s,d excited
         sample_unique = sample_unique[:, self.exchange_order]
@@ -1515,7 +1515,7 @@ class Graph_MPS(nn.Module):
         psi = psi_amp * psi_phase
         # sample-phase
         # the extra phase is the order of change the sample order to natural order(i.e. 0,1,2,...)
-        extra_phase = permute_sgn_compile(self.exchange_order, sample_unique.long(), self.nqubits)
+        extra_phase = permute_sgn(self.exchange_order, sample_unique.long(), self.nqubits)
         psi = psi * extra_phase
         # for cal. the s,d excited
         sample_unique = sample_unique[:, self.exchange_order]
@@ -1721,31 +1721,6 @@ def permute_sgn_torch(
                     sgn[b] = 1 - sgn[b]
             index[b][i] = image2[i]
     return -2 * sgn + 1
-
-
-@torch.library.custom_op("mylib::permute_sgn", mutates_args={})
-def _permute_sgn(
-    image2: Tensor,  # (sorb,)
-    onstate: Tensor,  # (nbatch, sorb,)
-    sorb: int,
-) -> Tensor:
-    return permute_sgn(image2, onstate, sorb)
-
-
-@_permute_sgn.register_fake
-def _(image2, onstate, sorb) -> Tensor:
-    nbatch = onstate.shape[0]
-    result = torch.empty(nbatch, dtype=torch.int64, device=onstate.device)
-    return result
-
-
-@torch.compile
-def permute_sgn_compile(
-    image2: Tensor,  # (sorb,)
-    onstate: Tensor,  # (nbatch, sorb,)
-    sorb: int,
-) -> tuple[Tensor, Tensor]:
-    return _permute_sgn(image2, onstate, sorb)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ class SampleMethod(Enum):
     AR: Autoregressive sampling
     MCMC: Standard Markov Chain Monte Carlo
     RESTRICTED: Restricted sampling in specific space
-    PTMC: Parallel Tempering Monte Carlo
+    PTMC: Parallel Tempering Monte Carlo alias for MCMC with beta list
     HybridMC: Hybrid Monte Carlo using MPS propose
     """
 

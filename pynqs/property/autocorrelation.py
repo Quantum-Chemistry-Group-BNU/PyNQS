@@ -32,6 +32,15 @@ from pynqs.sample import Sampler, SampleParams
 from pynqs.sample.comm_sample import x2string
 
 
+def _configure_autocorr_mcmc_params(mcmc_params: MCMCParams, burn_in: int, block_steps: int) -> None:
+    mcmc_params.therm_step = 0
+    mcmc_params.n_sweep = block_steps
+    mcmc_params.sample_interval = block_steps
+    mcmc_params.use_last = True
+    if burn_in > 0:
+        mcmc_params.iter0_extra_therm = burn_in
+
+
 def autocorr_func_1d_torch(x, norm=True):
     # 记录原始形状，以便最后恢复
     original_shape = x.shape
@@ -112,9 +121,7 @@ class PropertyAutoCorr(Property):
 
     @torch.no_grad()
     def eval(self):
-        self.sampler.SamplerState.mcmc_params.therm_step = self.burn_in
-        self.sampler.SamplerState.mcmc_params.n_sweep = self.block_steps
-        self.sampler.SamplerState.mcmc_params.sample_interval = self.block_steps
+        _configure_autocorr_mcmc_params(self.sampler.SamplerState.mcmc_params, self.burn_in, self.block_steps)
 
         eloc_series = []
 
@@ -123,8 +130,6 @@ class PropertyAutoCorr(Property):
                 logger.info(f"Start {i_block}th autocorrelation block {time.ctime()}", master=True)
             state, prob, (eloc, sloc), (eloc_mean, sloc_mean) = self.sampler.run(epoch=i_block)
             eloc_series.append(eloc)
-            self.sampler.SamplerState.mcmc_params.therm_step = 0
-            self.sampler.SamplerState.mcmc_params.starting = "last"
 
             all_sample = self.sampler.all_sample_counts.sum()
             if self.rank == 0:
@@ -210,9 +215,7 @@ class PropertyAutoCorr_Occ(Property):
 
     @torch.no_grad()
     def eval(self):
-        self.SamplerState.mcmc_params.therm_step = self.burn_in
-        self.SamplerState.mcmc_params.n_sweep = self.block_steps
-        self.SamplerState.mcmc_params.sample_interval = self.block_steps
+        _configure_autocorr_mcmc_params(self.SamplerState.mcmc_params, self.burn_in, self.block_steps)
 
         eloc_series = []
 
@@ -236,9 +239,6 @@ class PropertyAutoCorr_Occ(Property):
                 logger.info(str(stats_O), master=True)
 
             eloc_series.append(eloc)
-
-            self.SamplerState.mcmc_params.therm_step = 0
-            self.SamplerState.mcmc_params.starting = "last"
 
             if self.rank == 0:
                 x = unpackbits(state[0, :], self.sorb)[0]

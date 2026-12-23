@@ -7,6 +7,10 @@
 
 namespace squant {
 
+__host__ void reconstruct_kets_cuda(
+    const unsigned long *bra, const int16_t *merged, const int64_t *slots,
+    unsigned long *out, int sorb, int noA, int noB, int64_t rows, int64_t count);
+
 // states: (nbatch, bra_len * 8), bra: (nbatch, sorb)
 __host__ void packbits_cuda(uint8_t *states, const uint8_t *bra,
                                  const int sorb, const int nbatch,

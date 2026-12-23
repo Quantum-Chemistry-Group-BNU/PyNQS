@@ -11,6 +11,7 @@ from torch.optim.optimizer import Optimizer
 from torch.nn.parallel import DistributedDataParallel as DDP
 from loguru import logger
 
+from pynqs.ansatz.backflow.projected_linear import ProjectionCaches
 from pynqs.utils.hamiltonian import ElectronInfo
 from pynqs.sample import Sampler
 from pynqs.utils.public_function import (
@@ -86,6 +87,8 @@ class CITrain:
         self.device = pre_CI.device
 
         self.model = model
+        self._projection_caches = ProjectionCaches(self.model)
+        self._projection_caches.refresh()
         self.opt = opt
         self.dtype = dtype
         self.sorb = sorb
@@ -217,6 +220,7 @@ class CITrain:
             if epoch <= self.pre_max_iter:
                 self.clip_grad(epoch=epoch)
                 self.opt.step()
+                self._projection_caches.refresh()
                 if self.lr_scheduler is not None:
                     self.lr_scheduler.step()
 

@@ -41,20 +41,14 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
     }
 
     n_iter = 0
-    re_total_time = re.compile(r"^Total energy")
-    re_grad = re.compile(r"^Calculating grad")
-    re_eloc_detail = re.compile(r"Total energy cost time")
-    re_sample = re.compile(r"Completed (AR|MCMC|Gumbel).*Sampling")
-    re_comm = re.compile(r"Sample-Comm")
+    last_iteration_time = ""
+    re_sample = re.compile(r"Completed (AR|PT-MCMC|MCMC|Gumbel).*Sampling")
     re_num = re.compile(r"\d+\.\d+[Ee][+-]?\d+")
-    re_unique_sample = re.compile(r"^All-Rank unique sample:")
     re_memory = re.compile(r"memory allocated:.*using memory")
-    re_L2_grad = re.compile(r"^L2-Gradient")
-    re_coeff = re.compile(r"Coeff:")
     find_num = lambda line: list(map(float, re_num.findall(line)))
     re_iter_end = re.compile(r"(\d+)-th only Sampling finished|(\d+) iteration end")
 
-    flag_start = False  # Begin VMC iteration
+    flag_start = False  # Begin VMC or TwoStep iteration
     flag_rank_out_0 = False  # rank: 0 Completed AR Sampling ... old
     flag_rank_out_1 = False  # [rank0] Completed AR Sampling ... new
     world_size = 0
@@ -64,14 +58,14 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
             if line.startswith("The number param of NQS model:"):
                 num_params = int(re.search(r"\d+", line).group())
             if not flag_start:
-                if line.startswith("Begin VMC iteration"):
+                if line.startswith(("Begin VMC iteration", "Begin TwoStep iteration")):
                     flag_start = True
                 else:
                     continue
             if flag_rank_out_0 or flag_rank_out_1:
                 ...
             else:
-                if re_sample.search(line):
+                if "Sampling" in line and re_sample.search(line):
                     if line.startswith("rank: "):
                         flag_rank_out_0 = True
                     elif line.startswith("[rank"):
@@ -79,18 +73,19 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
                     else:
                         raise NotImplementedError
 
-            if re_comm.search(line):
+            # Use literal checks for fixed labels and guard the remaining regex searches.
+            if "Sample-Comm" in line:
                 # Sample-Comm, Gather: 1.284E-02 s, Scatter: 1.934E-02 s, merge: 4.328E-04 s
                 # sample_comm_time.append(find_num(line))
                 iteration_data["sample_comm_time"].append(find_num(line))
-            elif re_sample.search(line):
+            elif "Sampling" in line and re_sample.search(line):
                 # rank: 0 Completed AR Sampling: 3.640E-02 s, unique sample: 1000000 -> 36
                 # [rank0] Completed AR Sampling: 3.640E-02 s, unique sample: 1000000 -> 36
                 if line.startswith("[rank0]") or line.startswith("rank: 0"):
                     t = find_num(line)[0]
                     # sample_time.append(t)
                     iteration_data["sample_time"].append(t)
-            elif re_eloc_detail.search(line):
+            elif "Total energy cost time" in line:
                 # [rank0]: Total energy cost time: 1.303E+01 ms, Detail time: 8.932E-02 ms 9.644E-03 ms 4.761E+00 ms
                 # rank: 0 Total energy cost time: 1.303E+01 ms, Detail time: 8.932E-02 ms 9.644E-03 ms 4.761E+00 ms
                 if line.startswith("rank: "):
@@ -138,35 +133,35 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
                 # Fn_var.append(float(line[4]))  # ± std
                 iteration_data["Fn_mean"].append(float(line[2]))
                 iteration_data["Fn_var"].append(float(line[4]))
-            elif re_grad.search(line):
+            elif line.startswith("Calculating grad"):
                 # auto-grad, update param
                 # Calculating grad: 2.221E-02 s, update param: 4.656E-04 s
                 # grad_time.append(find_num(line))
                 iteration_data["grad_time"].append(find_num(line))
-            elif re_total_time.search(line):
+            elif line.startswith("Total energy"):
                 # Total energy -0.712721038 a.u., cost time 1.076E-01 s
                 lines = line.split()
                 # total_time.append(float(lines[-2]))
                 # energy.append(float(lines[2]))
                 iteration_data["total_time"].append(float(lines[-2]))
                 iteration_data["energy"].append(float(lines[2]))
-            elif re_unique_sample.search(line):
+            elif line.startswith("All-Rank unique sample:"):
                 # All-Rank unique sample: 1120, Broadcast LUT: 6.990E-06 s
                 line = line.split()
                 # unique_sample.append(int(line[3][:-1]))
                 # LUT_broadcast.append(float(line[-2]))
                 iteration_data["unique_sample"].append(int(line[3][:-1]))
                 iteration_data["LUT_broadcast"].append(float(line[-2]))
-            elif re_memory.search(line):
+            elif "using memory" in line and re_memory.search(line):
                 # cuda:0 memory allocated: 0.01662 GiB, using memory: 1.03842 GiB
                 # memory.append(float(line.split()[-2]))
                 iteration_data["memory"].append(float(line.split()[-2]))
                 # max_memory = max(float(line[-2]), max_memory)
-            elif re_L2_grad.search(line):
+            elif line.startswith("L2-Gradient"):
                 # L2-Gradient: 4.31592E-01, Max-Gradient: 2.85833E-01
                 # l2_grad.append(find_num(line))
                 iteration_data["l2_grad"].append(find_num(line))
-            elif re_coeff.search(line):
+            elif "Coeff:" in line:
                 # Hybrid energy: -119.230689047, spin-raising: 6.56414E-06, Coeff: 9.818404E-01 1.897086E-01
                 line = line.split()
                 # ci_nqs_coeff.append(list(map(float, line[-2:])))
@@ -189,39 +184,34 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
                 iteration_data["LM_lamb"].append(float(line.split()[-3].rstrip(",")))
                 iteration_data["LM_c0"].append(float(line.split()[-5].rstrip(",")))
 
-            elif re_iter_end.search(line):
+            elif (" iteration end" in line or "-th only Sampling finished" in line) and (
+                iteration_end := re_iter_end.search(line)
+            ):
                 n_iter += 1
+                last_iteration_time = line[iteration_end.end() :].strip() if iteration_end[2] else ""
 
                 for key, value in iteration_data.items():
-                    if len(value) == 0:
+                    if not value:
                         if key in ("l2_grad_multi", "max_grad_multi", "ci_nqs_coeff", "grad_time", "l2_grad"):
-                            iteration_data[key] = [0.0, 0.0]
-                        elif key in ("eloc_time"):
-                            iteration_data[key] = [0.0, 0.0, 0.0, 0.0]
-                        elif key in ("sample_comm_time"):
-                            iteration_data[key] = [0.0, 0.0, 0.0]
+                            value = [0.0, 0.0]
+                        elif key == "eloc_time":
+                            value = [0.0, 0.0, 0.0, 0.0]
+                        elif key == "sample_comm_time":
+                            value = [0.0, 0.0, 0.0]
                         else:
-                            iteration_data[key] = [0.0]
-                    else:
-                        if key in ("eloc_time"):
-                            value = np.mean(np.asarray(value).reshape(-1, 4), axis=0)
-                            iteration_data["eloc_time"] = value / 1e03
-                        elif key in ("memory"):
-                            iteration_data["memory"] = max(value)
-                        elif key in ("fn_var", "Fn_var", "spin_var", "eloc_var"):
-                            iteration_data[key] = np.array([value]) ** 2
-                        elif key in ("sample_comm_time"):
-                            value = np.sum(np.array(value).reshape(-1, 3), axis=0)
-                            iteration_data[key] = value
-                        elif key in ("LUT_broadcast", "sample_time"):
-                            value = np.mean(np.array(value).reshape(-1, 1), axis=0)
-                            iteration_data[key] = value
-                        elif key in ("unique_sample"):
-                            iteration_data[key] = np.max(value)
+                            value = [0.0]
+                    elif key == "eloc_time":
+                        value = np.mean(np.asarray(value).reshape(-1, 4), axis=0) / 1e03
+                    elif key in ("memory", "unique_sample"):
+                        value = max(value)
+                    elif key in ("fn_var", "Fn_var", "spin_var", "eloc_var"):
+                        value = np.asarray(value) ** 2
+                    elif key == "sample_comm_time":
+                        value = np.sum(np.asarray(value).reshape(-1, 3), axis=0)
+                    elif key in ("LUT_broadcast", "sample_time"):
+                        value = np.mean(np.asarray(value).reshape(-1, 1), axis=0)
                     dtype = np.double if key != "unique_sample" else np.int64
-
-                    value = iteration_data[key]
-                    iteration_data[key] = np.array(value, dtype=dtype).reshape(-1)
+                    iteration_data[key] = np.asarray(value, dtype=dtype).reshape(-1)
 
                 # for key in iteration_data.keys():
                 #     print(key, iteration_data[key], iteration_data[key].shape, end ="\n")
@@ -285,6 +275,13 @@ def read_time_from_log(filename: str, verbose: bool = False, save_file: bool = F
     data = np.column_stack(data)
 
     df_time = pd.DataFrame(data, columns=columns)
+    if last_iteration_time:
+        try:
+            completed_at = time.strptime(last_iteration_time, "%a %b %d %H:%M:%S %Y")
+        except ValueError:
+            pass
+        else:
+            df_time.attrs["last_iteration_time"] = time.strftime("%Y-%m-%d %H:%M:%S", completed_at)
     if "n-sample" in df_time.columns:
         df_time["n-sample"] = np.int64(df_time["n-sample"])
 

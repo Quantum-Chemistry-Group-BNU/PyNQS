@@ -327,12 +327,12 @@ def sign_IaIb2ONV(space: np.ndarray | Tensor, sorb: int) -> np.ndarray:
     convert IaIb -> ONV
     """
     assert space.shape[1] == sorb
-    num_det = space.shape[0]
-    sign = np.ones(num_det, dtype=np.double)
-    for i in range(num_det):
-        sign[i] = ONV(onv=space[i]).phase()
-
-    return sign
+    if isinstance(space, Tensor):
+        space = space.detach().cpu().numpy()
+    alpha, beta = space[:, ::2], space[:, 1::2]
+    # Move beta_q past each occupied alpha_p with p > q.
+    swaps = (alpha * (np.cumsum(beta, axis=1) - beta)).sum(axis=1)
+    return 1.0 - 2.0 * (swaps % 2)
 
 
 def torch_unique_index(x: Tensor, dim: int = 0) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -615,10 +615,11 @@ def ansatz_batch(
     batch: int,
     sorb: int,
     device: torch.device,
-    dtype: torch.dtype,
+    dtype: torch.dtype | None,
+    pad_to_batch: bool = False,
 ) -> Tensor:
     """
-    split-batch
+    split-batch; dtype=None preserves the model's output dtype.
     """
     if x.dtype == torch.uint8:
         convert = lambda y: unpackbits(y, sorb)
@@ -626,15 +627,27 @@ def ansatz_batch(
         assert x.size(1) == sorb
         convert = lambda x: x
 
-    if batch == -1 or x.size(0) == 0 or batch >= x.size(0):
+    def call(y: Tensor) -> Tensor:
+        size = y.size(0)
+        if pad_to_batch and 0 < size < batch:
+            padding = y[:1].expand(batch - size, *y.shape[1:])
+            y = torch.cat((y, padding), dim=0)
+            return func(convert(y)).to(dtype)[:size]
+        return func(convert(y)).to(dtype)
+
+    if batch == -1 or x.size(0) == 0:
         return func(convert(x)).to(dtype)
+    elif batch >= x.size(0):
+        return call(x)
+    elif dtype is None:
+        return torch.cat([call(part).reshape(-1) for part in x.split(batch)])
     else:
         idx_lst = [0] + split_batch_idx(x.size(0), batch)
         # TODO: using list[Tensor] maybe better
         result = torch.empty(x.size(0), device=device, dtype=dtype)
         for i in range(len(idx_lst) - 1):
             start, end = idx_lst[i], idx_lst[i + 1]
-            result[start:end] = func(convert(x[start:end])).to(dtype).view(-1)
+            result[start:end] = call(x[start:end]).view(-1)
         return result
 
 

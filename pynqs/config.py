@@ -103,15 +103,18 @@ class DtypeConfig(Config):
         self.apply(use_float64=True, use_complex=True, device="cuda")
         super().__init__(*args, **kwargs)
 
-    def apply(self, use_float64: bool, use_complex: bool, device: str) -> None:
+    def apply(self, use_float64: bool, use_complex: bool, device: str | torch.device) -> None:
         self.use_float64 = use_float64
         self.use_complex = use_complex
         self._real_dtype = torch.float64 if use_float64 else torch.float32
         self._complex_dtype = torch.complex128 if use_float64 else torch.complex64
         torch.set_default_dtype(self._real_dtype)
-        device = device.lower()
-        assert device in ("cpu", "cuda")
-        self.device = torch.device(device)
+        if isinstance(device, str):
+            device = device.lower()
+        device = torch.device(device)
+        if device.type not in ("cpu", "cuda"):
+            raise ValueError(f"unsupported device={device}; expected cpu or cuda")
+        self.device = device
 
         if self.use_complex:
             self._default_dtype = self._complex_dtype

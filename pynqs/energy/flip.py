@@ -42,6 +42,8 @@ def Func(
 
     if use_LUT:
         lut_idx, lut_not_idx, lut_value = WF_LUT.lookup(x)
+        if lut_not_idx.numel() == 0:
+            return lut_value
 
     if use_unique:
         if use_LUT:

@@ -2,10 +2,8 @@ from __future__ import annotations
 
 from functools import partial
 import time
-import os
 import warnings
 import torch
-import torch.distributed as dist
 
 from dataclasses import dataclass
 from typing import Literal, Tuple, Optional
@@ -15,15 +13,16 @@ from loguru import logger
 from scipy import special
 
 from pynqs.energy.etot import gather_extra_psi, gather_flip
+from pynqs.energy.reduced import supports_reduced
 from pynqs.utils.hamiltonian import ElectronInfo
-from pynqs.utils.lut import WavefunctionLUT
-from pynqs.energy import calculate_energy
+from pynqs.utils.lut import NESWavefunctionLUT, WavefunctionLUT
 from pynqs.distributed import (
     all_gather_tensor,
     get_rank,
     get_world_size,
 )
 from pynqs.utils.public_function import (
+    ansatz_batch,
     setup_seed,
     diff_rank_seed,
 )
@@ -31,10 +30,10 @@ from pynqs.utils.det_helper import DetLUT
 from pynqs.utils.pyscf_helper.operator import spin_raising
 from pynqs.utils.enums import ElocMethod, SampleMethod
 from pynqs.config import dtype_config
-from pynqs.ansatz import MultiPsi, AlphaPsi
+from pynqs.ansatz import Excitedwavefunctions, MultiPsi, AlphaPsi
 from pynqs.sample.base import BaseSampler, PoolParams, RESTRICTEDParams, MCMCParams, ARParams, ExactParams
 from pynqs.sample.exact import ExactSampler
-from pynqs.sample.metropolis import MCMCSampler, PTMCSampler
+from pynqs.sample.metropolis import MCMCSampler
 from pynqs.sample.hybrid import HybridSampler
 from pynqs.sample.autoregressive import ARSampler
 from pynqs.sample.restricted import RestrictedSampler
@@ -64,13 +63,13 @@ SAMPLER_MAPPING: dict[SampleMethod | sampler_string, BaseSampler] = {
     SampleMethod.AR: ARSampler,
     SampleMethod.MCMC: MCMCSampler,
     SampleMethod.RESTRICTED: RestrictedSampler,
-    SampleMethod.PTMC: PTMCSampler,
+    SampleMethod.PTMC: MCMCSampler,
     SampleMethod.HYBRIDMC: MCMCSampler,
     "Exact": ExactSampler,
     "AR": ARSampler,
     "MCMC": MCMCSampler,
     "RESTRICTED": RestrictedSampler,
-    "PTMC": PTMCSampler,
+    "PTMC": MCMCSampler,
     "HybridMC": MCMCSampler,
 }
 
@@ -85,7 +84,7 @@ class Sampler:
         self,
         nqs: DDP,
         ele_info: ElectronInfo,
-        sample_params: SampleParams,
+        sample_params: SampleParams | BaseSampler,
         use_spin_raising: bool = False,
         spin_raising_coeff: float = 1.0,
         only_sample: bool = False,
@@ -100,17 +99,45 @@ class Sampler:
         self.read_electron_info(self.ele_info)
         self.nqs = nqs
         self.NES_w = NES_w
+        self.NES_K = NES_K
         # self.therm_step = therm_step
 
-        method_sample = sample_params.method_sample
-        eloc_params = sample_params.eloc_params
-        params = sample_params.params
-        seed = sample_params.seed
-        only_AD = sample_params.only_AD
-        use_spin_flip = sample_params.use_spin_flip
-        det_lut = sample_params.det_lut
+        prebuilt_sampler = sample_params if isinstance(sample_params, BaseSampler) else None
+        if prebuilt_sampler is None:
+            method_sample = sample_params.method_sample
+            eloc_params = sample_params.eloc_params
+            params = sample_params.params
+            seed = sample_params.seed
+            only_AD = sample_params.only_AD
+            use_spin_flip = sample_params.use_spin_flip
+            debug_exact = sample_params.debug_exact
+        else:
+            required = (
+                "eloc_params",
+                "params",
+                "seed",
+                "sorb",
+                "nele",
+                "noa",
+                "nob",
+                "ddp_model",
+                "device",
+                "use_LUT",
+                "NES_K",
+                "use_same_tree",
+            )
+            missing = [name for name in required if not hasattr(prebuilt_sampler, name)]
+            if missing:
+                raise TypeError(f"prebuilt sampler is missing required attributes: {missing}")
+            method_sample = type(prebuilt_sampler).__name__
+            eloc_params = prebuilt_sampler.eloc_params
+            params = prebuilt_sampler.params
+            seed = prebuilt_sampler.seed
+            only_AD = False
+            use_spin_flip = False
+            debug_exact = None
 
-        if sample_params.debug_exact is not None:
+        if debug_exact is not None:
             if self.rank == 0:
                 logger.warning(f"SampleParams.debug' will be removed in last version", master=True)
 
@@ -134,10 +161,12 @@ class Sampler:
                 f"WARNING: HybridSampler is now redirected to MCMCSampler, where using MPS as starting is implemented"
             )
 
-        state = SAMPLER_MAPPING[self.method_sample]
         self.exact = False
-        if issubclass(state, ExactSampler):
-            self.exact = True
+        state = None
+        if prebuilt_sampler is None:
+            state = SAMPLER_MAPPING[self.method_sample]
+            if issubclass(state, ExactSampler):
+                self.exact = True
 
         # control eloc
         self.eloc_param = eloc_params
@@ -146,7 +175,7 @@ class Sampler:
         # psi(x') can be looked from WaveFunction look-up table
         self.use_sample_space = False
         self.reduce_psi = False
-        self.use_LUT = self.eloc_param.use_LUT
+        self.use_LUT = eloc_params.use_LUT and not eloc_params.mixed_precision
         if eloc_method == ElocMethod.SAMPLE_SPACE:
             self.use_sample_space = True
         elif eloc_method == ElocMethod.REDUCE:
@@ -162,18 +191,40 @@ class Sampler:
             raise ValueError(f"Exact optimization only support 'eloc_method = ElocMethod.SIMPLE'")
 
         self.params = params
-        self.SamplerState = state(
-            self.nqs,
-            self.params,
-            self.fci_size,
-            self.sorb,
-            self.nele,
-            self.noa,
-            self.nob,
-            self.use_LUT,
-            self.device,
-            NES_K=NES_K,
-        )
+        if prebuilt_sampler is None:
+            self.SamplerState = state(
+                self.nqs,
+                self.params,
+                self.fci_size,
+                self.sorb,
+                self.nele,
+                self.noa,
+                self.nob,
+                self.use_LUT,
+                self.device,
+                NES_K=NES_K,
+            )
+        else:
+            expected = (self.sorb, self.nele, self.noa, self.nob)
+            actual = (
+                prebuilt_sampler.sorb,
+                prebuilt_sampler.nele,
+                prebuilt_sampler.noa,
+                prebuilt_sampler.nob,
+            )
+            if prebuilt_sampler.ddp_model is not self.nqs:
+                raise ValueError("prebuilt sampler and Sampler facade must share the same main model")
+            if actual != expected:
+                raise ValueError(f"prebuilt sampler sector {actual} does not match facade sector {expected}")
+            if torch.device(prebuilt_sampler.device) != self.device:
+                raise ValueError(
+                    f"prebuilt sampler device {prebuilt_sampler.device} does not match {self.device}"
+                )
+            if prebuilt_sampler.use_LUT != self.use_LUT:
+                raise ValueError("prebuilt sampler and ElocParams must agree on use_LUT")
+            if prebuilt_sampler.NES_K != NES_K:
+                raise ValueError(f"prebuilt sampler NES_K={prebuilt_sampler.NES_K} does not match {NES_K}")
+            self.SamplerState = prebuilt_sampler
         if self.exact:
             use_same_tree = True
         else:
@@ -197,7 +248,7 @@ class Sampler:
         # only sampling not calculations local-energy, applies to test AD memory
         self.only_AD = only_AD
 
-        self.WF_LUT: Optional[WavefunctionLUT] = None
+        self.WF_LUT: Optional[WavefunctionLUT | NESWavefunctionLUT] = None
 
         # only sampling not backward
         self.only_sample = only_sample
@@ -217,11 +268,6 @@ class Sampler:
         if self.spin_raising_param < 1e-5:
             # self.use_spin_raising = False
             warnings.warn(f"<S-S+> Penalty: {self.spin_raising_param:.5E} too little")
-        if self.use_spin_raising:
-            x = spin_raising(self.sorb, c1=1.0)
-            self.h1e_spin = x[0].to(self.device)
-            self.h2e_spin = x[1].to(self.device)
-
         self.use_multi_psi = False
         self.extra_norm: Tensor = None
         self.extra_psi_pow: Tensor = None
@@ -229,15 +275,22 @@ class Sampler:
             self.use_multi_psi = True
 
         self.use_spin_flip = use_spin_flip
-        self.use_LUT = self.eloc_param.use_LUT
-
+        sparse_spin = (
+            self.eloc_param.sparse_spin
+            and self.reduce_psi
+            and supports_reduced(self.nqs.module, self.dtype, self.use_multi_psi, self.use_spin_flip)
+        )
+        if self.use_spin_raising and not sparse_spin:
+            h1e_spin, h2e_spin = spin_raising(self.sorb, c1=1.0)
+            self.h1e_spin = h1e_spin.to(self.device)
+            self.h2e_spin = h2e_spin.to(self.device)
         self.clip_eloc = clip_eloc
         if self.clip_eloc and self.only_sample:
             warnings.warn(
                 f"Local energy clipping is used only in training, not in evaluation.", UserWarning, 2
             )
 
-        self.use_pool_sampling = sample_params.use_pool_sampling
+        self.use_pool_sampling = sample_params.use_pool_sampling if prebuilt_sampler is None else False
         if self.use_pool_sampling:
             pool_params = sample_params.pool_params
             if pool_params.use_its:
@@ -315,7 +368,7 @@ class Sampler:
         return result
 
     def gather_sample(self, sample_unique: Tensor, sample_counts: Tensor):
-        if self.method_sample in SAMPLER_MAPPING.keys() and not self.exact:
+        if not self.exact:
             counts_all = all_gather_tensor(sample_counts, self.device)
             counts_all = torch.cat(counts_all) if self.world_size > 1 else counts_all[0]
             n_sample = counts_all.sum().item()
@@ -337,7 +390,6 @@ class Sampler:
             n_sweep=n_sweep,
         )
 
-        self.WF_LUT = wf_lut
         return self.calculate_eloc(
             sample_unique,
             sample_prob,
@@ -512,14 +564,68 @@ class Sampler:
         n_sample = self.gather_sample(sample_unique, sample_counts)
         return sample_unique, sample_counts, sample_prob, wf_lut, n_sample
 
+    def _is_nes_model(self) -> bool:
+        return self.NES_K > 1 and isinstance(self.nqs.module, Excitedwavefunctions)
+
+    @torch.no_grad()
+    def _build_nes_single_wf_lut(self, sample: Tensor) -> NESWavefunctionLUT:
+        if not self._is_nes_model():
+            raise TypeError("NES single-state LUT can only be built for Excitedwavefunctions")
+
+        model = self.nqs.module
+        sample = sample.to(self.device)
+        sample_all = all_gather_tensor(sample, self.device)
+        sample_all = torch.cat(sample_all) if self.world_size > 1 else sample_all[0]
+        if sample_all.numel() == 0:
+            raise ValueError("Cannot build NES single-state LUT from an empty sample")
+
+        single_key = torch.unique(sample_all.contiguous(), dim=0).contiguous()
+        single_luts = []
+        for ansatz_idx, single_ansatz in enumerate(model.single_ansatz):
+            wf_value = ansatz_batch(
+                single_ansatz,
+                single_key,
+                self.eloc_param.fp_batch,
+                self.sorb,
+                self.device,
+                self.dtype,
+            )
+            single_luts.append(WavefunctionLUT(single_key, wf_value, self.sorb, self.device))
+            if self.rank == 0:
+                logger.debug(
+                    f"NES single LUT ansatz {ansatz_idx}: "
+                    f"single states {single_key.size(0)}, dtype {wf_value.dtype}",
+                    master=True,
+                )
+
+        nes_lut = NESWavefunctionLUT(single_luts, K=self.NES_K, sorb=self.sorb)
+        if self.rank == 0:
+            logger.debug(str(nes_lut), master=True)
+        return nes_lut
+
+    def _energy_wf_lut(
+        self,
+        sample: Tensor,
+        wf_lut: WavefunctionLUT | NESWavefunctionLUT | None,
+    ) -> WavefunctionLUT | NESWavefunctionLUT | None:
+        if not self._is_nes_model():
+            return wf_lut if self.use_LUT else None
+        if not self.use_LUT:
+            return None
+        if isinstance(wf_lut, NESWavefunctionLUT):
+            return wf_lut
+        return self._build_nes_single_wf_lut(sample)
+
     def calculate_eloc(
         self,
         sample: Tensor,
         sample_prob: Tensor,
         n_sample: int,
-        wf_lut: WavefunctionLUT,
+        wf_lut: WavefunctionLUT | NESWavefunctionLUT | None,
         operator_prefix: str = None,
     ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor], tuple[Tensor, Tensor]]:
+        wf_lut = self._energy_wf_lut(sample, wf_lut)
+        self.WF_LUT = wf_lut
         if self.use_multi_psi or self.use_spin_flip:
             if self.use_multi_psi:
                 func = gather_extra_psi

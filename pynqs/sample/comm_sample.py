@@ -13,6 +13,7 @@ from pynqs.ansatz.hybrid.excited import nes_to_nqs, nqs_to_nes
 from pynqs.libs.C_extension import merge_rank_sample, packbits, unpackbits
 from pynqs.utils.lut import WavefunctionLUT
 from pynqs.distributed import (
+    all_gather_tensor,
     broadcast_tensor,
     gather_tensor,
     get_rank,
@@ -41,6 +42,44 @@ def x2string(x0):
     return ans[::-1]
 
 
+def _log_topk(sorb: int, rows: Tensor, counts: Tensor, values: Tensor, total_count: int) -> None:
+    """Rank sampled rows by amplitude magnitude and print signed amplitudes on rank zero."""
+    values = values.reshape(-1)
+    counts = counts.reshape(-1)
+    k = min(values.numel(), samples_topk_config.topk)
+    # Ranking by |psi| avoids underflow when squaring small amplitudes.
+    indices = values.abs().topk(k).indices
+    logger.info(f"Top-{k} configuration:", master=True)
+    logger.info(f"\tocc.{' '*((sorb//2)-4)}\t wf       \tcount\tfreq", master=True)
+    if not k:
+        return
+    states = unpackbits(rows[indices], sorb).cpu()
+    for i, (state, wf, count) in enumerate(zip(states, values[indices].tolist(), counts[indices].tolist())):
+        logger.info(f"{i}\t{x2string(state)}\t{wf: .3e}\t{count}\t{count / total_count:.3E}", master=True)
+
+
+def _log_master_topk(
+    sorb: int, master: Tensor, rows: Tensor | None, counts: Tensor | None, total_count: int
+) -> None:
+    """Gather only local winners. Rank zero already owns the merged rows and counts."""
+    world_size = get_world_size()
+    if world_size == 1:
+        _log_topk(sorb, rows, counts, master, total_count)
+        return
+
+    k = min(master.numel(), samples_topk_config.topk)
+    local = master.abs().topk(k, sorted=False).indices
+    # One variable-length gather. FP64 preserves FP32 values and integer row IDs up to 2**53.
+    candidates = torch.stack((local.double(), master[local].double()), dim=1)
+    parts = gather_tensor(candidates, master.device)
+    if get_rank() == 0:
+        # scatter_tensor splits consecutive rows, giving one extra row to the first ranks.
+        starts = [0] + split_length_idx(len(rows), world_size)[:-1]
+        indices = torch.cat([part[:, 0].long() + start for part, start in zip(parts, starts)])
+        values = torch.cat([part[:, 1] for part in parts])
+        _log_topk(sorb, rows[indices], counts[indices], values, total_count)
+
+
 def gather_scatter_sample(
     sorb: int,
     unique: torch.Tensor,
@@ -55,6 +94,7 @@ def gather_scatter_sample(
     gamma: float | None = None,
     reweight_func: Callable[[Tensor], Tensor] = None,
     NES_K: int = 1,
+    wf_master_fn: Callable[[Tensor], Tensor] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, WavefunctionLUT]:
     """
     1. Gather sample-unique/counts from every rank, compress uint64 to uint8
@@ -73,7 +113,9 @@ def gather_scatter_sample(
 
     rank = get_rank()
     world_size = get_world_size()
+    debug = samples_topk_config.debug
     need_wf_values = use_LUT or abs(alpha - 2.0) > 1.0e-12
+    gather_values = need_wf_values or wf_master_fn is not None or debug
     t0 = time.time_ns()
     # Gather unique, counts, wf_value
     if compress:
@@ -83,17 +125,18 @@ def gather_scatter_sample(
     unique_all = gather_tensor(unique, device)
     count_all = gather_tensor(counts, device)
     wf_value_all: Tensor | None = None
-    if need_wf_values:
+    if gather_values:
         wf_value_all = gather_tensor(wf_value, device)
         if rank == 0:
             wf_value_all = torch.cat(wf_value_all)
     processes_synchronize()
 
     # check unique and counts
+    total_count = 0
     if rank == 0:
         unique_length = [i.size(0) for i in unique_all]
-        count_length = [i.sum().item() for i in count_all]
-        s = f"All-rank samples {sum(unique_length)//NES_K}, counts: {sum(count_length)}"
+        total_count = sum(i.sum().item() for i in count_all)
+        s = f"All-rank samples {sum(unique_length)//NES_K}, counts: {total_count}"
         logger.info(s, master=True)
 
     t1 = time.time_ns()
@@ -108,7 +151,7 @@ def gather_scatter_sample(
             merge_unique, merge_inv, merge_idx = torch_unique_index(unique_all, dim=0)[:3]
             length = merge_unique.shape[0]  # ns
             merge_unique = nes_to_nqs(merge_unique, NES_K)  # (ns,K,sorb) -> (K*ns,sorb)
-            if need_wf_values:
+            if gather_values:
                 wf_value_unique = wf_value_all[merge_idx]
 
             # merge prob
@@ -122,7 +165,7 @@ def gather_scatter_sample(
             merge_counts = count_all
             merge_prob = count_all / count_all.sum()
             merge_unique = unique_all
-            if need_wf_values:
+            if gather_values:
                 wf_value_unique = wf_value_all
     else:
         merge_counts: Tensor = None
@@ -132,33 +175,38 @@ def gather_scatter_sample(
 
     t2 = time.time_ns()
 
-    debug = samples_topk_config.debug
-    if rank == 0 and debug:
-        if not use_LUT:
-            raise ValueError(f"use LUT when inputting top-k samples")
-        prob_value_unique = wf_value_unique.abs() ** 2
-        top_k = samples_topk_config.topk
-        k = k = min(len(prob_value_unique), top_k)
-        n_all = torch.sum(count_all)
-        _, topk_indices = torch.topk(prob_value_unique, k=k, dim=0)
-        logger.info(f"Top-{k} configuration:", master=True)
-        logger.info(f"\tocc.{' '*((sorb//2)-4)}\t wf       \tcount\tfreq", master=True)
-        for i in range(k):
-            index = topk_indices[i]
-            x = unpackbits(merge_unique[index], sorb)
-            temp_string = x2string(x.flatten())
-            temp_wf = wf_value_unique[index]
-            temp_count = merge_counts[index]
-            freq = (temp_count / n_all).item()
-            logger.info(f"{i}\t{temp_string}\t{temp_wf: .3e}\t{temp_count}\t{freq:.3E}", master=True)
+    if rank == 0 and debug and wf_master_fn is None:
+        _log_topk(sorb, merge_unique, merge_counts, wf_value_unique, total_count)
 
     # Scatter unique, counts
     if merge_unique is not None:
         # (ns*K,bra_len) -> (ns,K*bra_len)
         merge_unique = merge_unique.reshape(-1, NES_K * merge_unique.shape[-1])
     unique_rank = scatter_tensor(merge_unique, device, torch.uint8)
-    unique_rank = unique_rank.reshape(NES_K * unique_rank.shape[0], -1)
+    unique_rank = unique_rank.reshape(NES_K * unique_rank.shape[0], unique_rank.size(1) // NES_K)
     counts_rank = scatter_tensor(merge_counts, device, torch.int64)
+    if wf_master_fn is not None:
+        # Master rescoring for importance weights is independent of LUT use.
+        chain = scatter_tensor(wf_value_unique, device, dtype)
+        master = wf_master_fn(unique_rank).flatten() if len(unique_rank) else chain.new_empty(0)
+        weights = counts_rank.double() * master.double().square() / chain.double().abs().pow(alpha)
+        total = weights.sum()
+        all_reduce_tensor(total)
+        if not torch.isfinite(total) or total <= 0:
+            raise FloatingPointError("Invalid mixed MCMC weights: check chain support and master amplitudes")
+        prob_rank = (weights / total).to(dtype.to_real())
+        lut = None
+        if use_LUT:
+            keys = broadcast_tensor(merge_unique, device, torch.uint8)
+            values = torch.cat(all_gather_tensor(master, device))
+            if rank == 0 and debug:
+                # LUT construction already gathered master amplitudes in global row order.
+                _log_topk(sorb, keys, merge_counts, values, total_count)
+            lut = WavefunctionLUT(keys, values, sorb, device)
+        elif debug:
+            _log_master_topk(sorb, master, merge_unique, merge_counts, total_count)
+        return unique_rank, counts_rank, prob_rank, lut
+
     prob_rank = scatter_tensor(merge_prob, device, dtype.to_real())
 
     t3 = time.time_ns()

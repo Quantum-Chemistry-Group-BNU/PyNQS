@@ -19,7 +19,7 @@ from pynqs.distributed import (
     broadcast_tensor,
     all_gather_tensor,
 )
-from .utilis_SR import safe_cholesky_solve, compute_O
+from .utils_sr import safe_cholesky_solve, compute_O
 
 
 class March(Optimizer):

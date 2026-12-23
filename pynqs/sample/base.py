@@ -16,7 +16,9 @@ from pynqs.utils.public_function import get_Num_SinglesDoubles
 
 
 class ProposeRule(Protocol):
-    def __call__(self, state: Tensor, *, gen: Generator = None) -> tuple[Tensor, Tensor]:
+    def __call__(
+        self, state: Tensor, *, gen: Generator = None
+    ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         """
         state: the current state (n-walker, ...)
         gen: generator (:class:`torch.Generator`, optional): a pseudorandom number generator for sampling
@@ -24,6 +26,7 @@ class ProposeRule(Protocol):
         Returns:
             x: (n-walker, sorb)
             next_state: (n-walker, ...)
+            log_q_fix: optional log(q(state | next_state) / q(next_state | state))
         """
         ...
 
@@ -80,9 +83,11 @@ class MCMCParams:
     alpha: float = 2.0
     gamma: float | None = None
     """reweight prob using gamma(default: 2- alpha) when alpha != 2.0"""
-    beta: Tensor = Tensor([1.0])
+    beta: Tensor | list[float] | tuple[float, ...] = field(default_factory=lambda: torch.tensor([1.0]))
     propose_rule: ProposeRule | Literal["S", "SD"] | None = None
-    starting: Literal["random", "last", "aux", "aux-last"] = "random"
+    starting: Literal["random", "aux", "checkpoint"] = "random"
+    use_last: bool = False
+    iter0_extra_therm: int = 0
     aux_wf_params: aux_WF_Params = None
     prob_use_aux: float | Callable[[int], float] = 0
     aux_sample_batch: int = None
@@ -93,6 +98,10 @@ class MCMCParams:
     """compile _metropolis_step"""
     compile_kwargs: dict = field(default_factory=lambda: {"dynamic": False, "fullgraph": True})
     only_compile_model: bool = False
+    chunk_size: int = 4
+    """Number of Metropolis updates fused into one compiled chunk."""
+    fp_batch: int = -1
+    """Maximum model forward batch size; -1 disables splitting."""
 
     use_unique: bool = True
     """
@@ -106,6 +115,35 @@ class MCMCParams:
         1. keep raw samples inside each rank
         2. skip the global deduplication on rank0
     """
+    zero_beta_refresh_interval: int | None = 1
+    """Replace beta=0 replicas with random states every N steps; None disables replacement."""
+    mixed_precision: bool = False
+    """Use FP16 proposals and reweight the retained samples to the FP32 master distribution."""
+
+    def __post_init__(self) -> None:
+        if self.starting not in ("random", "aux", "checkpoint"):
+            hint = {
+                "last": 'starting="random", use_last=True',
+                "aux-last": 'starting="aux", use_last=True',
+            }.get(self.starting, 'starting="random", starting="aux", or starting="checkpoint"')
+            raise ValueError(f"Unsupported MCMC starting={self.starting!r}; use {hint}")
+        if self.iter0_extra_therm < 0:
+            raise ValueError(f"iter0_extra_therm must be >= 0, got {self.iter0_extra_therm}")
+        if (
+            not isinstance(self.fp_batch, int)
+            or isinstance(self.fp_batch, bool)
+            or (self.fp_batch != -1 and self.fp_batch < 1)
+        ):
+            raise ValueError(f"fp_batch must be -1 or a positive integer, got {self.fp_batch!r}")
+        if self.zero_beta_refresh_interval is not None and (
+            not isinstance(self.zero_beta_refresh_interval, int)
+            or isinstance(self.zero_beta_refresh_interval, bool)
+            or self.zero_beta_refresh_interval < 1
+        ):
+            raise ValueError(
+                "zero_beta_refresh_interval must be a positive integer or None, "
+                f"got {self.zero_beta_refresh_interval!r}"
+            )
 
     def __repr__(self) -> str:
         lines = [f"{type(self).__name__}:\n("]

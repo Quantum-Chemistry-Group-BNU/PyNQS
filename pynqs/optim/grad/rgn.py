@@ -15,7 +15,7 @@ from pynqs.distributed import all_gather_tensor, all_reduce_tensor, get_rank
 
 from .eloc_grad import compute_dEloc
 from .lm import update
-from .utilis_SR import _l2, compute_O, safe_cholesky_solve
+from .utils_sr import _l2, compute_O, safe_cholesky_solve
 
 
 @torch.no_grad

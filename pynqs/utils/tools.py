@@ -13,6 +13,8 @@ import torch
 from pathlib import Path
 from subprocess import PIPE, check_output
 
+from .git_snapshot import git_worktree_snapshot
+
 PLATFORM = sys.platform
 
 
@@ -62,7 +64,16 @@ SYSCTL_FLAG_TRANSLATIONS = {
 
 
 def get_sysctl_cpu():
-    sysctl_text = exec_in_terminal(["sysctl", "-a"])
+    try:
+        sysctl_text = exec_in_terminal(["sysctl", "-a"])
+    except Exception:
+        return {
+            "brand_string": "unknown",
+            "flags": [],
+            "unknown_flags": [],
+            "supports_avx": False,
+            "supports_avx2": False,
+        }
     info = {}
     for line in sysctl_text.splitlines():
         if not line.startswith("machdep.cpu."):
@@ -184,6 +195,10 @@ def dump_input() -> str:
     s += f"numpy {np.__version__} torch {torch.__version__}\n"
     s += f"Date: {time.ctime()}\n"
     s += f"PyNQS Version: {VERSION}\n"
+    s += f"Torch initial seed: {torch.initial_seed()}; threads: {torch.get_num_threads()}\n"
+    s += f"Distributed world size: {torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1}\n"
+    s += f"CUDA runtime: {torch.version.cuda}; deterministic algorithms: {torch.are_deterministic_algorithms_enabled()}\n"
+    s += git_worktree_snapshot() + "\n"
     if hasattr(__main__, "__file__"):
         filename = os.path.abspath(__main__.__file__)
         s += f"Input file: {filename}\n"

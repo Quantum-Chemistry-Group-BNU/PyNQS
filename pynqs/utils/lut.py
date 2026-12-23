@@ -137,3 +137,75 @@ class WavefunctionLUT:
             + f"    Using HashTable: {USE_HASH}\n"
             + f"    Memory: {self.memory:.3f} MiB\n"
         )
+
+
+class NESWavefunctionLUT:
+    r"""
+    Lookup tables for excited-state NQS single-state wavefunctions.
+
+    ``Excitedwavefunctions`` evaluates a determinant built from K single ansatz
+    values.  Local-energy construction needs the single ansatz values
+    ``phi_j(S_k)``, not the final determinant value for the tuple
+    ``(S_1, ..., S_K)``.  This wrapper keeps one ordinary ``WavefunctionLUT``
+    per single ansatz while preserving a compact object for sampler/optimizer
+    ownership and cleanup.
+    """
+
+    def __init__(
+        self,
+        single_luts: list[WavefunctionLUT],
+        K: int,
+        sorb: int,
+    ) -> None:
+        if len(single_luts) != K:
+            raise ValueError(f"Expected {K} single LUTs for NES, got {len(single_luts)}")
+        if K <= 0:
+            raise ValueError(f"K must be positive, got {K}")
+        for idx, lut in enumerate(single_luts):
+            if lut.sorb != sorb:
+                raise ValueError(f"single_luts[{idx}].sorb = {lut.sorb}, expected {sorb}")
+
+        self.single_luts = single_luts
+        self.K = K
+        self.sorb = sorb
+        self.rank = get_rank()
+        self.world_size = get_world_size()
+
+    def __name__(self) -> Literal["NESWavefunctionLUT"]:
+        return "NESWavefunctionLUT"
+
+    @property
+    def dtype(self):
+        return self.single_luts[0].dtype
+
+    @property
+    def memory(self) -> float:
+        return sum(lut.memory for lut in self.single_luts)
+
+    def single_lut(self, ansatz_idx: int) -> WavefunctionLUT:
+        if ansatz_idx < 0 or ansatz_idx >= self.K:
+            raise IndexError(f"ansatz_idx out of range for K={self.K}: {ansatz_idx}")
+        return self.single_luts[ansatz_idx]
+
+    def lookup_single(self, ansatz_idx: int, onv: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        return self.single_lut(ansatz_idx).lookup(onv)
+
+    def to(self, device: str) -> None:
+        for lut in self.single_luts:
+            lut.to(device)
+
+    def clean_memory(self) -> None:
+        for lut in self.single_luts:
+            lut.clean_memory()
+
+    def __repr__(self) -> str:
+        key_shapes = [tuple(lut.bra_key.size()) for lut in self.single_luts]
+        value_shapes = [lut.wf_value.size(0) for lut in self.single_luts]
+        return (
+            f"{type(self).__name__}(\n"
+            + f"    K: {self.K}\n"
+            + f"    single-key shapes: {key_shapes}\n"
+            + f"    single-value shapes: {value_shapes}\n"
+            + f"    sorb: {self.sorb}\n"
+            + f"    Memory: {self.memory:.3f} MiB\n"
+        )

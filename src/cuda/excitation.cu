@@ -193,8 +193,10 @@ __device__ T get_comb_SD_fused_cuda(unsigned long *comb, const int *merged,
     Hij *= static_cast<T>(sgn);
     // printf("hij: %.4e\n", Hij);
   }
-  for(int i = 0; i < MAX_SORB_LEN; i++){
-    comb[i] = ket[i];
+  // The Hij-only path still needs the local ket for parity.
+  if (comb != nullptr) {
+    for (int i = 0; i < MAX_SORB_LEN; i++)
+      comb[i] = ket[i];
   }
   return Hij;
 }

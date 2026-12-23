@@ -171,7 +171,7 @@ def grad(
         del prob_batch, log_psi_f, loss
 
     # TODO: check (zbwu-25-11-06)
-    with MemoryTrack(device) as track:
+    with MemoryTrack(device, "Energy gradient") as track:
         begin = 0
         # disable gradient synchronizations in the rank
         with nqs.no_sync():
@@ -191,7 +191,7 @@ def grad(
         grads = [p.grad.detach().view(-1) for p in nqs.parameters() if p.grad is not None]
         if len(grads) > 0:
             gi_l2 = 0.5 * torch.linalg.vector_norm(torch.cat(grads)).item()
-            logger.info(f"GD |Gi|: {gi_l2:.4e}", master=True)
+            logger.debug(f"GD |Gi|: {gi_l2:.4e}", master=True)
         logger.info(f"Reduce-loss: {reduce_loss[0].item():.4E}", master=True)
 
 

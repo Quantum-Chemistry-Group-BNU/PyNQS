@@ -801,7 +801,7 @@ class PoolSampler_v1(BaseSampler):
         nob: int,
     ) -> None:
         if self.target_space is None:
-            with MemoryTrack(self.device) as track:
+            with MemoryTrack(self.device, "ITS pool") as track:
                 self.target_space = self.updates_target_space_v1(
                     samples,
                     h1e,
@@ -820,7 +820,7 @@ class PoolSampler_v1(BaseSampler):
             include_samples=self.include_samples,
         )
 
-        with MemoryTrack(self.device) as track:
+        with MemoryTrack(self.device, "ITS pool") as track:
             # reduce memory
             target_space = self.updates_target_space_v1(
                 core_space_rank,

@@ -294,8 +294,8 @@ class NNBWavefunction(nn.Module):
 
         index = index.unsqueeze(1).unsqueeze(-1).expand(-1, n_det, -1, nele)  # (nbatch, n_det, nele, 1)
         # index = mask.nonzero(as_tuple=False).view(nbatch, nele, 2)[:, :, 1]
-        # out = torch.gather(borb, dim=2, index=index) #  (nbatch, n_det, nele, nele)
-        out2 = torch.take_along_dim(borb, index, dim=2)
+        out2 = torch.gather(borb, dim=2, index=index)  #  (nbatch, n_det, nele, nele)
+        # out2 = torch.take_along_dim(borb, index, dim=2)
         # torch.cuda.synchronize()
         # t2 = time.time_ns()
 
@@ -973,7 +973,8 @@ class FNNBF(NNBWavefunction):
             index.unsqueeze(1).unsqueeze(1).unsqueeze(-1).expand(-1, n_det, Nj, -1, nele)
         )  # (nbatch, n_det, nele, 1)
 
-        out2 = torch.take_along_dim(borb, index, dim=3)
+        out2 = torch.gather(borb, dim=3, index=index)
+        # out2 = torch.take_along_dim(borb, index, dim=3)
 
         out2 = torch.linalg.det(out2 * self.normalization)
 
@@ -1117,7 +1118,8 @@ class FNNBF_res(NNBWavefunction):
             index.unsqueeze(1).unsqueeze(1).unsqueeze(-1).expand(-1, n_det, Nj, -1, nele)
         )  # (nbatch, n_det, nele, 1)
 
-        out2 = torch.take_along_dim(borb, index, dim=3)
+        out2 = torch.gather(borb, dim=3, index=index)
+        # out2 = torch.take_along_dim(borb, index, dim=3)
 
         # out2 = torch.linalg.det(out2*self.normalization)
         mat = out2 * self.normalization
@@ -1534,7 +1536,9 @@ class SAAM_NNBF(NNBWavefunction):
                 index.unsqueeze(1).unsqueeze(1).unsqueeze(-1).expand(-1, n_det, Nj, -1, nele)
             )  # (nbatch, n_det, nele, 1)
 
-            out2 = torch.take_along_dim(borb, index, dim=3)
+            out2 = torch.gather(borb, dim=3, index=index)
+            # out2 = torch.take_along_dim(borb, index, dim=3)
+
             out2 = torch.linalg.det(out2 * self.normalization)
             out2 = torch.sum(out2, dim=1)
             out2 = torch.sum(out2 * batch_Fj, dim=1)
