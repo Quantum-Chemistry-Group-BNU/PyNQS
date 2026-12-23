@@ -423,23 +423,23 @@ if triton is not None:
 
     @triton.jit
     def _seg_gemm_kernel(
-        h_ptr: Tensor,
-        wblk_ptr: Tensor,
-        bblk_ptr: Tensor,
-        t_cfg_ptr: Tensor,
-        t_slot_ptr: Tensor,
-        tile_orb_ptr: Tensor,
-        tile_start_ptr: Tensor,
-        tile_len_ptr: Tensor,
-        out_ptr: Tensor,
-        nrm_ptr: Tensor,
-        H: int,
-        DNe: int,
+        h_ptr,
+        wblk_ptr,
+        bblk_ptr,
+        t_cfg_ptr,
+        t_slot_ptr,
+        tile_orb_ptr,
+        tile_start_ptr,
+        tile_len_ptr,
+        out_ptr,
+        nrm_ptr,
+        H,
+        DNe,
         NE: tl.constexpr,
         BT: tl.constexpr,
         BK: tl.constexpr,
         BD: tl.constexpr,
-    ) -> None:
+    ):
         nrm = tl.load(nrm_ptr)
         pid = tl.program_id(0)
         # Sentinel tiles (capacity padding / empty orbitals) have length 0; exit
@@ -488,16 +488,16 @@ if triton is not None:
 
     @triton.jit
     def _seg_gemm_wa_kernel(
-        h_ptr: Tensor,
-        wblk_ptr: Tensor,
-        bblk_ptr: Tensor,
-        t_cfg_ptr: Tensor,
-        t_slot_ptr: Tensor,
-        tile_orb_ptr: Tensor,
-        tile_start_ptr: Tensor,
-        tile_len_ptr: Tensor,
-        out_ptr: Tensor,
-        nrm_ptr: Tensor,
+        h_ptr,
+        wblk_ptr,
+        bblk_ptr,
+        t_cfg_ptr,
+        t_slot_ptr,
+        tile_orb_ptr,
+        tile_start_ptr,
+        tile_len_ptr,
+        out_ptr,
+        nrm_ptr,
         HH: tl.constexpr,
         DNEC: tl.constexpr,
         NEC: tl.constexpr,
@@ -506,7 +506,7 @@ if triton is not None:
         BDQ: tl.constexpr,
         LP: tl.constexpr,
         TAIL: tl.constexpr,
-    ) -> None:
+    ):
         """W as the left operand. Main and optional tail share the gathered hidden tile."""
         pid = tl.program_id(0)
         length = tl.load(tile_len_ptr + pid)
@@ -578,25 +578,25 @@ if triton is not None:
 
     @triton.jit
     def _linear_f16_f32out_kernel(
-        a_ptr: Tensor,
-        w_ptr: Tensor,
-        bias_ptr: Tensor,
-        c_ptr: Tensor,
-        M: int,
-        N: int,
-        K: int,
-        sam: int,
-        sak: int,
-        swn: int,
-        swk: int,
-        scm: int,
-        scn: int,
+        a_ptr,
+        w_ptr,
+        bias_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        sam,
+        sak,
+        swn,
+        swk,
+        scm,
+        scn,
         has_bias: tl.constexpr,
         BM: tl.constexpr,
         BN: tl.constexpr,
         BK: tl.constexpr,
         GROUP: tl.constexpr,
-    ) -> None:
+    ):
         pid = tl.program_id(0)
         grid_m = tl.cdiv(M, BM)
         grid_n = tl.cdiv(N, BN)

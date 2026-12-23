@@ -16,17 +16,17 @@ if triton is not None:
 
     @triton.jit
     def _tree_kernel(
-        orbital: Tensor,
-        spin: Tensor,
-        chi: Tensor,
-        norm: Tensor,
-        out: Tensor,
+        orbital,
+        spin,
+        chi,
+        norm,
+        out,
         N: tl.constexpr,
         D: tl.constexpr,
         J: tl.constexpr,
         TILE: tl.constexpr,
         TILES: tl.constexpr,
-    ) -> None:
+    ):
         # Specialize to the actual tree fragment, including its shorter final block.
         pid = tl.program_id(0)
         bd = pid // TILES

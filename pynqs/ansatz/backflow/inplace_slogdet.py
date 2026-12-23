@@ -63,16 +63,16 @@ if triton is not None:
 
     @triton.jit
     def _lu_psi_kernel(
-        lu_ptr: Tensor,
-        ipiv_ptr: Tensor,
-        out_ptr: Tensor,
-        extra_ptr: Tensor,
+        lu_ptr,
+        ipiv_ptr,
+        out_ptr,
+        extra_ptr,
         N: tl.constexpr,
         TN: tl.constexpr,
         DD: tl.constexpr,
         STORE_TERMS: tl.constexpr,
         SLOGDET: tl.constexpr,
-    ) -> None:
+    ):
         # One program per configuration. Both reductions use the same
         # one-based pivot parity, diagonal signs and zero-pivot convention.
         pid = tl.program_id(0)
